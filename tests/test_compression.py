@@ -394,3 +394,16 @@ def test_high_volume_events_stay_within_budget_and_preserve_key_decisions():
     assert len(result.text) <= 32_000
     assert "초반 핵심 결론: 구글 로그인 확정" in result.text
     assert "후반 최종 확정: 12월 23일 시연 영상 제출" in result.text
+
+
+def test_table_cells_are_retained_as_board_content():
+    before = {"type": "TABLE", "version": 0, "data": {"cells": [["안건", "담당"], ["배포", "현준"]]}}
+    events = [
+        MeetingEvent(seq=1, type="ELEMENT_CREATE", who=1, el=7, payload=before),
+        MeetingEvent(seq=2, type="ELEMENT_UPDATE", who=1, el=7,
+                     payload={"before": before, "data": {"cells": [["안건", "담당"], ["배포", "성민"]]}}),
+    ]
+    timeline = compress_events_for_catch_up(events)
+    assert "안건 | 담당" in timeline.text
+    assert "배포 | 성민" in timeline.text
+    assert "표" in timeline.text

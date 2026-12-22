@@ -18,6 +18,7 @@ _ELEMENT_LABELS = {
     "MEMO": "메모",
     "NOTE": "메모",
     "TEXT": "텍스트",
+    "TABLE": "표",
     "RECT": "사각형",
     "ELLIPSE": "원",
     "DIAMOND": "마름모",
@@ -140,7 +141,20 @@ def _element_label(raw_type: Any) -> str:
 def _extract_text(data: Any) -> str:
     if isinstance(data, dict) and isinstance(data.get("text"), str):
         return data["text"].strip()
-    return ""
+    return table_text(data.get("cells")) if isinstance(data, Mapping) else ""
+
+
+def table_text(cells: Any) -> str:
+    if not isinstance(cells, list):
+        return ""
+    lines = []
+    for index, row in enumerate(cells, 1):
+        if not isinstance(row, list):
+            continue
+        values = [cell.strip().replace("\n", " ") if isinstance(cell, str) else "" for cell in row]
+        if any(values):
+            lines.append(f"{index}행: {' | '.join(values)}")
+    return " / ".join(lines)
 
 
 def _format_data(data: Any, *, include_null_links: bool = False) -> str:
@@ -160,6 +174,11 @@ def _format_data(data: Any, *, include_null_links: bool = False) -> str:
     if isinstance(text, str) and text.strip():
         parts.append(f'"{_truncate(text.strip())}"')
         handled.add("text")
+
+    if isinstance(data.get("cells"), list):
+        cells = table_text(data["cells"])
+        parts.append(f'표 셀: "{_truncate(cells)}"' if cells else "빈 표")
+        handled.add("cells")
 
     if "x" in data or "y" in data:
         coords = []

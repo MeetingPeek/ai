@@ -16,11 +16,13 @@ from datetime import datetime
 from typing import Any
 
 from app.schemas import CanvasSnapshotElement, MeetingEvent
+from app.timeline import table_text
 
 _ELEMENT_LABELS: dict[str, str] = {
     "MEMO": "메모",
     "NOTE": "메모",
     "TEXT": "텍스트",
+    "TABLE": "표",
     "RECT": "사각형",
     "ELLIPSE": "원",
     "DIAMOND": "마름모",
@@ -28,7 +30,8 @@ _ELEMENT_LABELS: dict[str, str] = {
     "STROKE": "펜",
 }
 
-_TEXT_ELEMENT_TYPES = {"MEMO", "NOTE", "TEXT"}
+_TEXT_ELEMENT_TYPES = {"MEMO", "NOTE", "TEXT", "TABLE"}
+_TEXT_FIELDS = {"text", "cells"}
 _SHAPE_ELEMENT_TYPES = {"RECT", "ELLIPSE", "DIAMOND"}
 
 # 시각적 배치·서식만 바꾸는 키: 이 키들만 바뀐 수정은 요약 노이즈로 간주합니다.
@@ -428,11 +431,9 @@ def _event_to_entry(
         el_type = _normalize_type(before.get("type")) or (element_types.get(el, "") if el is not None else "")
         label = _element_label(el_type)
 
-        has_text_change = False
         old_text = _extract_text(before_data)
-        new_text = _extract_text(data) if "text" in data else old_text
-        if "text" in data and new_text != old_text:
-            has_text_change = True
+        new_text = _extract_text(data) if _TEXT_FIELDS.intersection(data) else old_text
+        has_text_change = new_text != old_text
 
         link_changes = _describe_arrow_link_changes(data, before_data, element_texts)
 
@@ -446,7 +447,10 @@ def _event_to_entry(
         unknown_keys = {
             k: v
             for k, v in data.items()
-            if k not in _VISUAL_NOISE_KEYS and k not in {"text", "fill", "startLink", "endLink"} and v is not None
+            if k not in _VISUAL_NOISE_KEYS
+            and k not in _TEXT_FIELDS
+            and k not in {"fill", "startLink", "endLink"}
+            and v is not None
         }
 
         if not (has_text_change or link_changes or has_fill_change or unknown_keys):
@@ -1061,7 +1065,7 @@ def _element_label(el_type: str) -> str:
 def _extract_text(data: Any) -> str:
     if isinstance(data, Mapping) and isinstance(data.get("text"), str):
         return data["text"].strip()
-    return ""
+    return table_text(data.get("cells")) if isinstance(data, Mapping) else ""
 
 
 def _format_actor(who: int | None, members: Mapping[int, str]) -> str:
