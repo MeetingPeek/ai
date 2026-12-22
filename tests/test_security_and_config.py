@@ -68,6 +68,43 @@ def test_stub_provider_works_without_api_key_and_unknown_provider_fails_cleanly(
     assert "[stub] [#1] 메모 생성" == result.parsed["summary"]
 
     with pytest.raises(AppError) as exc_info:
-        create_llm_provider(Settings(ai_provider="openai"))
+        create_llm_provider(Settings(ai_provider="unknown"))
     assert exc_info.value.status_code == 503
     assert exc_info.value.code == "AI_UNAVAILABLE"
+
+
+def test_ai_base_url_env_and_provider_resolution(monkeypatch):
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.setenv("AI_BASE_URL", "https://gms.ssafy.io/gmsapi/")
+    get_settings.cache_clear()
+
+    settings = get_settings()
+    assert settings.ai_base_url == "https://gms.ssafy.io/gmsapi/"
+    assert (
+        settings.resolved_base_url()
+        == "https://gms.ssafy.io/gmsapi/generativelanguage.googleapis.com"
+    )
+
+    assert (
+        Settings(ai_provider="openai", ai_base_url="https://gms.ssafy.io/gmsapi").resolved_base_url()
+        == "https://gms.ssafy.io/gmsapi/api.openai.com/v1"
+    )
+    assert (
+        Settings(
+            ai_provider="anthropic", ai_base_url="https://gms.ssafy.io/gmsapi"
+        ).resolved_base_url()
+        == "https://gms.ssafy.io/gmsapi/api.anthropic.com"
+    )
+    assert (
+        Settings(
+            ai_provider="openai",
+            ai_base_url="https://gms.ssafy.io/gmsapi/api.openai.com/v1/",
+        ).resolved_base_url()
+        == "https://gms.ssafy.io/gmsapi/api.openai.com/v1"
+    )
+    assert (
+        Settings(ai_provider="openai", ai_base_url="").resolved_base_url()
+        == "https://api.openai.com/v1"
+    )
+    assert Settings(ai_provider="stub", ai_base_url="https://gms.ssafy.io/gmsapi").resolved_base_url() == ""
+    get_settings.cache_clear()

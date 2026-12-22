@@ -31,6 +31,7 @@ class LLMResponse:
     text: str
     parsed: dict[str, Any] | None = None
     model: str = ""
+    usage: dict[str, int] | None = None
 
 
 class LLMProvider(Protocol):
@@ -43,16 +44,31 @@ class LLMProvider(Protocol):
 
 
 def create_llm_provider(settings: Settings) -> LLMProvider:
-    """설정의 AI_PROVIDER 값에 따라 적절한 LLMProvider 구현체를 반환합니다.
-
-    [미구현 항목]
-    - `openai`, `gemini` 등 실제 SDK 연동은 모델 확정 후 같은 디렉터리에 모듈을 추가해 연결합니다.
-    """
-    provider = settings.ai_provider.lower()
+    """설정의 AI_PROVIDER 값에 따라 적절한 LLMProvider 구현체를 반환합니다."""
+    provider = settings.ai_provider.strip().lower()
     if provider == "stub":
         from app.llm.stub import StubLLMProvider
 
         return StubLLMProvider(model=settings.ai_model)
+
+    if provider in {"openai", "gemini", "anthropic"}:
+        if not settings.ai_api_key:
+            raise ai_unavailable("AI_API_KEY가 설정되지 않았습니다.")
+
+        from app.llm.providers import AnthropicProvider, GeminiProvider, OpenAIProvider
+
+        base_url = settings.resolved_base_url()
+        common_kwargs = {
+            "model": settings.ai_model,
+            "api_key": settings.ai_api_key,
+            "base_url": base_url,
+            "timeout_seconds": settings.ai_timeout_seconds,
+        }
+        if provider == "openai":
+            return OpenAIProvider(**common_kwargs)
+        if provider == "gemini":
+            return GeminiProvider(**common_kwargs)
+        return AnthropicProvider(**common_kwargs)
 
     raise ai_unavailable(
         f"지원하지 않거나 아직 연결되지 않은 AI_PROVIDER입니다: {settings.ai_provider}"
