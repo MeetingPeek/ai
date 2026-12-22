@@ -8,8 +8,11 @@
 from __future__ import annotations
 
 import json
+import re
 
 from app.llm.base import LLMRequest, LLMResponse
+
+_SEQ_RE = re.compile(r"#(\d+)")
 
 
 class StubLLMProvider:
@@ -27,7 +30,27 @@ class StubLLMProvider:
             (line.strip() for line in request.user_prompt.splitlines() if line.strip()),
             "입력 없음",
         )
-        parsed = {"summary": f"[stub] {first_line}", "sources": []}
+        props = (
+            request.response_schema.get("properties")
+            if isinstance(request.response_schema, dict)
+            else None
+        )
+        if isinstance(props, dict) and "items" in props:
+            seqs = [int(match.group(1)) for match in _SEQ_RE.finditer(request.user_prompt)]
+            source_seqs = [seqs[0]] if seqs else []
+            parsed = {
+                "headline": f"[stub] {first_line}",
+                "items": [
+                    {
+                        "category": "DISCUSSION",
+                        "summary": f"[stub] {first_line}",
+                        "sourceSeqs": source_seqs,
+                    }
+                ],
+            }
+        else:
+            parsed = {"summary": f"[stub] {first_line}", "sources": []}
+
         return LLMResponse(
             text=json.dumps(parsed, ensure_ascii=False),
             parsed=parsed,
