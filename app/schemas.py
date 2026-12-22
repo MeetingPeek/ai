@@ -77,8 +77,8 @@ class CanvasSnapshotElement(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict)
 
 
-class CatchUpRequest(BaseModel):
-    """Spring 백엔드 -> AI 서버 `POST /internal/ai/catch-up` 요청 본문."""
+class MeetingRecords(BaseModel):
+    """권한이 확인된 회의의 이벤트와 참조 데이터."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -87,4 +87,7 @@ class CatchUpRequest(BaseModel):
     events: list[MeetingEvent] = Field(default_factory=list)
     members: dict[int, str] = Field(default_factory=dict)
     canvasSnapshot: list[CanvasSnapshotElement] = Field(default_factory=list)
+
+
+class CatchUpRequest(MeetingRecords):
     maxItems: int = Field(default=6, ge=1, le=12)
