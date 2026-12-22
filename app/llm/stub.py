@@ -39,13 +39,14 @@ class StubLLMProvider:
             seqs = [int(match.group(1)) for match in _SEQ_RE.finditer(request.user_prompt)]
             source_seqs = [seqs[0]] if seqs else []
             parsed = {
+                "headline": f"[stub] {first_line}",
                 "items": [
                     {
                         "category": "DISCUSSION",
                         "summary": f"[stub] {first_line}",
                         "sourceSeqs": source_seqs,
                     }
-                ]
+                ],
             }
         else:
             parsed = {"summary": f"[stub] {first_line}", "sources": []}

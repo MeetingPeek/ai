@@ -44,11 +44,12 @@ class SourceRef(BaseModel):
 
 
 class CatchUpSourceRef(SourceRef):
-    """캐치업 카드 UI에서 바로 칩/시간을 표시할 수 있도록 보강된 근거 참조."""
+    """캐치업 카드 UI와 근거 따라가기 띠에서 바로 표시할 수 있도록 보강된 근거 참조."""
 
     kind: Literal["CHAT", "CANVAS"] = "CANVAS"
     time: str | None = None
     label: str | None = None
+    actor: str | None = None
 
 
 class SummaryItem(BaseModel):

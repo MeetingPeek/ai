@@ -50,6 +50,7 @@ _ELEMENT_LABELS: dict[str, str] = {
 CATCH_UP_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "headline": {"type": "string"},
         "items": {
             "type": "array",
             "items": {
@@ -67,9 +68,9 @@ CATCH_UP_RESPONSE_SCHEMA: dict[str, Any] = {
                 },
                 "required": ["category", "summary", "sourceSeqs"],
             },
-        }
+        },
     },
-    "required": ["items"],
+    "required": ["headline", "items"],
 }
 
 
@@ -118,17 +119,21 @@ async def stream_catch_up(
         return
 
     if _should_use_hierarchical(compressed):
-        items = await _summarize_hierarchical(request, compressed, provider)
+        headline, items = await _summarize_hierarchical(request, compressed, provider)
         strategy = "hierarchical"
     else:
-        items = await _summarize_single(request, compressed, provider)
+        headline, items = await _summarize_single(request, compressed, provider)
         strategy = "single"
+
+    if items and headline:
+        yield SseEvent("headline", {"headline": headline})
 
     for item in items:
         yield SseEvent("item", item.model_dump())
 
     done_payload: dict[str, Any] = {
         "untilSeq": until_seq,
+        "headline": headline if items else None,
         "totalEvents": compressed.total_events,
         "compressedLines": compressed.compressed_lines,
         "droppedNoiseEvents": compressed.dropped_noise_events,
@@ -152,7 +157,7 @@ async def _summarize_single(
     request: CatchUpRequest,
     compressed: CompressedTimeline,
     provider: LLMProvider,
-) -> list[CatchUpItem]:
+) -> tuple[str | None, list[CatchUpItem]]:
     system_prompt = _build_single_system_prompt(request.maxItems)
     user_prompt = _build_timeline_user_prompt(request.meetingTitle, compressed.text)
     response = await provider.generate(
@@ -163,15 +168,15 @@ async def _summarize_single(
             temperature=0.2,
         )
     )
-    raw_items = _extract_raw_items(response.parsed, response.text)
-    return _verify_and_enrich_items(raw_items, request.events, request.maxItems)
+    headline, raw_items = _extract_raw_payload(response.parsed, response.text)
+    return headline, _verify_and_enrich_items(raw_items, request.events, request.members, request.maxItems)
 
 
 async def _summarize_hierarchical(
     request: CatchUpRequest,
     compressed: CompressedTimeline,
     provider: LLMProvider,
-) -> list[CatchUpItem]:
+) -> tuple[str | None, list[CatchUpItem]]:
     chunks = _split_entries_into_chunks(compressed.entries)
     per_chunk_max = max(3, min(5, request.maxItems))
 
@@ -190,16 +195,19 @@ async def _summarize_hierarchical(
     chunk_results = await asyncio.gather(*chunk_tasks)
 
     verified_map_items: list[CatchUpItem] = []
-    for raw_chunk_items in chunk_results:
+    fallback_headline: str | None = None
+    for chunk_headline, raw_chunk_items in chunk_results:
+        if chunk_headline:
+            fallback_headline = chunk_headline
         verified_map_items.extend(
-            _verify_and_enrich_items(raw_chunk_items, request.events, per_chunk_max)
+            _verify_and_enrich_items(raw_chunk_items, request.events, request.members, per_chunk_max)
         )
 
     if not verified_map_items:
-        return []
+        return None, []
 
     if len(verified_map_items) <= request.maxItems and len(chunks) == 1:
-        return verified_map_items[: request.maxItems]
+        return fallback_headline, verified_map_items[: request.maxItems]
 
     # Reduce 단계: 구간 요약을 합쳐 중복 제거 및 최신 결론 우선 정리
     reduce_lines = []
@@ -221,13 +229,15 @@ async def _summarize_hierarchical(
             temperature=0.2,
         )
     )
-    reduced_raw = _extract_raw_items(reduce_response.parsed, reduce_response.text)
-    reduced_verified = _verify_and_enrich_items(reduced_raw, request.events, request.maxItems)
+    reduced_headline, reduced_raw = _extract_raw_payload(reduce_response.parsed, reduce_response.text)
+    reduced_verified = _verify_and_enrich_items(
+        reduced_raw, request.events, request.members, request.maxItems
+    )
 
     # Reduce가 비정상적으로 비면 검증된 Map 결과로 안전하게 폴백
     if not reduced_verified:
-        return _dedupe_and_sort_items(verified_map_items, request.maxItems)
-    return reduced_verified
+        return fallback_headline, _dedupe_and_sort_items(verified_map_items, request.maxItems)
+    return reduced_headline or fallback_headline, reduced_verified
 
 
 async def _summarize_chunk(
@@ -238,7 +248,7 @@ async def _summarize_chunk(
     chunk_entries: Sequence[CompressedEntry],
     max_items: int,
     provider: LLMProvider,
-) -> list[dict[str, Any]]:
+) -> tuple[str | None, list[dict[str, Any]]]:
     chunk_text = "\n".join(entry.text for entry in chunk_entries)
     system_prompt = _build_single_system_prompt(max_items)
     header = f"[전체 {total_chunks}개 구간 중 {chunk_index}번째 구간]\n"
@@ -251,7 +261,7 @@ async def _summarize_chunk(
             temperature=0.2,
         )
     )
-    return _extract_raw_items(response.parsed, response.text)
+    return _extract_raw_payload(response.parsed, response.text)
 
 
 def _split_entries_into_chunks(entries: Sequence[CompressedEntry]) -> list[list[CompressedEntry]]:
@@ -279,7 +289,8 @@ def _build_single_system_prompt(max_items: int) -> str:
         "5. 단순 제안만 있고 동의나 확정 근거가 없으면 DECISION 대신 DISCUSSION 또는 OPEN으로 분류하세요.\n"
         "6. 모든 항목의 sourceSeqs에는 입력 타임라인의 `[#숫자 ...]`에 실제로 존재하는 숫자 seq만 1~3개 인용하세요. "
         "없는 번호를 지어내지 마세요.\n"
-        f"7. 각 summary는 자연스러운 한국어 해요체 1~2문장으로 간결하게 작성하고, 전체 항목은 최대 {max_items}개 이내로 정리하세요."
+        f"7. 각 summary는 자연스러운 한국어 해요체 1~2문장으로 간결하게 작성하고, 전체 항목은 최대 {max_items}개 이내로 정리하세요.\n"
+        "8. headline에는 이번 변경 전체의 핵심 흐름이나 결론을 한국어 해요체 한 문장(45자 내외)으로 적으세요."
     )
 
 
@@ -291,7 +302,8 @@ def _build_reduce_system_prompt(max_items: int) -> str:
         "2. 앞 구간에서 제안되거나 초안이었던 내용이 뒤 구간에서 수정·확정·폐기되었다면 최종 결과 중심으로 정리하세요.\n"
         "3. category는 DECISION, CHANGE, DISCUSSION, OPEN 중 하나만 사용하세요.\n"
         "4. sourceSeqs에는 반드시 입력된 중간 요약의 `(근거: #숫자 ...)`에 실제로 등장한 숫자만 1~3개 인용하세요.\n"
-        f"5. 중요도 순으로 중복 없이 최대 {max_items}개 이내의 간결한 한국어 해요체 문장으로 정리하세요."
+        f"5. 중요도 순으로 중복 없이 최대 {max_items}개 이내의 간결한 한국어 해요체 문장으로 정리하세요.\n"
+        "6. headline에는 전체 핵심 결론을 한국어 해요체 한 문장(45자 내외)으로 적으세요."
     )
 
 
@@ -300,7 +312,9 @@ def _build_timeline_user_prompt(meeting_title: str, timeline_text: str) -> str:
     return f"{header}회의 이벤트 타임라인:\n{timeline_text}"
 
 
-def _extract_raw_items(parsed: dict[str, Any] | None, raw_text: str) -> list[dict[str, Any]]:
+def _extract_raw_payload(
+    parsed: dict[str, Any] | None, raw_text: str
+) -> tuple[str | None, list[dict[str, Any]]]:
     data = parsed
     if data is None and raw_text.strip():
         try:
@@ -311,22 +325,26 @@ def _extract_raw_items(parsed: dict[str, Any] | None, raw_text: str) -> list[dic
             data = None
 
     if not isinstance(data, dict):
-        return []
+        return None, []
+
+    raw_headline = data.get("headline")
+    headline = raw_headline.strip() if isinstance(raw_headline, str) and raw_headline.strip() else None
 
     raw_items = data.get("items")
     if isinstance(raw_items, list):
-        return [item for item in raw_items if isinstance(item, dict)]
+        return headline, [item for item in raw_items if isinstance(item, dict)]
 
     # 단일 summary 형식 폴백
     if isinstance(data.get("summary"), str):
-        return [data]
+        return headline, [data]
 
-    return []
+    return headline, []
 
 
 def _verify_and_enrich_items(
     raw_items: Sequence[Mapping[str, Any]],
     events: Sequence[MeetingEvent],
+    members: Mapping[int, str],
     max_items: int,
 ) -> list[CatchUpItem]:
     by_seq = {event.seq: event for event in events}
@@ -343,7 +361,7 @@ def _verify_and_enrich_items(
             # 근거가 하나도 검증되지 않은 항목은 환각 방지를 위해 제외(NFR-06)
             continue
 
-        enriched = [_enrich_source(ref, by_seq[ref.seq]) for ref in valid_refs[:3]]
+        enriched = [_enrich_source(ref, by_seq[ref.seq], members) for ref in valid_refs[:3]]
         category = _normalize_category(raw.get("category"))
         verified_items.append(
             CatchUpItem(category=category, summary=summary, sources=enriched)
@@ -412,16 +430,20 @@ def _normalize_category(raw: Any) -> CatchUpCategory:
     return "DISCUSSION"
 
 
-def _enrich_source(ref: SourceRef, event: MeetingEvent) -> CatchUpSourceRef:
+def _enrich_source(
+    ref: SourceRef, event: MeetingEvent, members: Mapping[int, str]
+) -> CatchUpSourceRef:
     kind = "CHAT" if event.type == "CHAT" else "CANVAS"
     time_str = event.at.strftime("%H:%M") if event.at is not None else None
     label = _source_label(event)
+    actor = members.get(event.who) if event.who is not None else None
     return CatchUpSourceRef(
         seq=ref.seq,
         messageId=ref.messageId,
         kind=kind,
         time=time_str,
         label=label,
+        actor=actor,
     )
 
 

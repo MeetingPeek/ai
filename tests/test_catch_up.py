@@ -129,6 +129,7 @@ def test_catch_up_single_call_filters_hallucinations_and_enriches_sources(monkey
         # z 순서 변경은 압축 단계에서 제거되어 LLM 프롬프트에 아예 안 들어가야 함
         assert "z=9" not in req.user_prompt
         parsed = {
+            "headline": "구글 로그인에 아이디와 비밀번호를 추가하기로 확정했어요.",
             "items": [
                 {
                     "category": "DECISION",
@@ -140,7 +141,7 @@ def test_catch_up_single_call_filters_hallucinations_and_enriches_sources(monkey
                     "summary": "근거가 없는 환각 항목",
                     "sourceSeqs": [888],  # 검증 통과 근거 0개 -> 항목 전체 제외
                 },
-            ]
+            ],
         }
         return LLMResponse(text=json.dumps(parsed, ensure_ascii=False), parsed=parsed, model="gpt-4o-mini")
 
@@ -186,18 +187,24 @@ def test_catch_up_single_call_filters_hallucinations_and_enriches_sources(monkey
     res = _post_catch_up(app, payload)
     assert res.status_code == 200
     frames = _parse_sse(res.text)
-    assert len(frames) == 2
+    assert len(frames) == 3
 
-    event_name, item = frames[0]
+    assert frames[0] == (
+        "headline",
+        {"headline": "구글 로그인에 아이디와 비밀번호를 추가하기로 확정했어요."},
+    )
+
+    event_name, item = frames[1]
     assert event_name == "item"
     assert item["category"] == "DECISION"
     assert item["sources"] == [
-        {"seq": 12, "messageId": 101, "kind": "CHAT", "time": "14:03", "label": "대화"},
-        {"seq": 14, "messageId": None, "kind": "CANVAS", "time": "14:04", "label": "메모 추가"},
+        {"seq": 12, "messageId": 101, "kind": "CHAT", "time": "14:03", "label": "대화", "actor": "현준"},
+        {"seq": 14, "messageId": None, "kind": "CANVAS", "time": "14:04", "label": "메모 추가", "actor": "성민"},
     ]
 
-    done_name, done = frames[1]
+    done_name, done = frames[2]
     assert done_name == "done"
+    assert done["headline"] == "구글 로그인에 아이디와 비밀번호를 추가하기로 확정했어요."
     assert done["untilSeq"] == 14
     assert done["totalEvents"] == 3
     assert done["compressedLines"] == 2
@@ -305,9 +312,11 @@ def test_catch_up_works_with_default_stub_provider(monkeypatch):
     )
     assert res.status_code == 200
     frames = _parse_sse(res.text)
-    assert frames[0][0] == "item"
-    assert frames[0][1]["sources"][0]["seq"] == 5
-    assert frames[0][1]["sources"][0]["messageId"] == 55
-    assert frames[1][0] == "done"
-    assert frames[1][1]["untilSeq"] == 5
+    assert frames[0][0] == "headline"
+    assert frames[1][0] == "item"
+    assert frames[1][1]["sources"][0]["seq"] == 5
+    assert frames[1][1]["sources"][0]["messageId"] == 55
+    assert frames[1][1]["sources"][0]["actor"] == "성민"
+    assert frames[2][0] == "done"
+    assert frames[2][1]["untilSeq"] == 5
     get_settings.cache_clear()
