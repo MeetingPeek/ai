@@ -17,6 +17,10 @@ uv run uvicorn main:app --reload --host 127.0.0.1 --port 8000
 - 자동 문서: `http://127.0.0.1:8000/docs`
 - 환경변수 템플릿: `.env.example` 참고 (로컬에서 키 없이 실행할 때는 기본 `stub` 설정으로 동작)
 
+## 맞춤법·띄어쓰기 교정
+
+맞춤법·띄어쓰기 교정은 Spring이 `POST /internal/ai/proofread`에 `{"text":"회의를 시작 할게요."}`를 보내 호출합니다. 응답은 `{"correctedText":"회의를 시작할게요."}` 형식입니다. 교정을 사용하려면 기존 GMS 또는 공식 API 공급자 설정에 실제 모델과 키를 지정합니다.
+
 ## 테스트
 
 ```sh
