@@ -273,3 +273,124 @@ def test_coalesces_stroke_bursts_text_diffs_color_trials_and_preserves_agreement
         '[#10 10:05 성민] 메모(el=20) 수정: "초안" -> "최종안"',
         '[#12 10:07 성민] 메모("최종안", el=20) 수정: 색상 변경(yellow -> green)',
     ]
+
+
+def test_coalesces_interleaved_strokes_and_non_adjacent_canvas_edits():
+    events = [
+        # 두 사용자가 교차로 펜 획을 그려도 1줄로 병합
+        MeetingEvent(seq=1, type="ELEMENT_CREATE", who=1, el=1, payload={"type": "STROKE", "data": {"points": [[0, 0]]}}, at=_ts(1)),
+        MeetingEvent(seq=2, type="ELEMENT_CREATE", who=2, el=2, payload={"type": "STROKE", "data": {"points": [[1, 1]]}}, at=_ts(1)),
+        MeetingEvent(seq=3, type="ELEMENT_CREATE", who=1, el=3, payload={"type": "STROKE", "data": {"points": [[2, 2]]}}, at=_ts(1)),
+        # 채팅 없이 메모 A와 메모 B를 번갈아 수정해도 각 요소별 순변화 1줄씩만 남김
+        MeetingEvent(
+            seq=4,
+            type="ELEMENT_UPDATE",
+            who=1,
+            el=10,
+            payload={"data": {"text": "A-1"}, "before": {"type": "MEMO", "data": {"text": "A-0"}}},
+            at=_ts(2),
+        ),
+        MeetingEvent(
+            seq=5,
+            type="ELEMENT_UPDATE",
+            who=2,
+            el=20,
+            payload={"data": {"text": "B-1"}, "before": {"type": "MEMO", "data": {"text": "B-0"}}},
+            at=_ts(2),
+        ),
+        MeetingEvent(
+            seq=6,
+            type="ELEMENT_UPDATE",
+            who=1,
+            el=10,
+            payload={"data": {"text": "A-최종"}, "before": {"type": "MEMO", "data": {"text": "A-1"}}},
+            at=_ts(3),
+        ),
+        MeetingEvent(
+            seq=7,
+            type="ELEMENT_UPDATE",
+            who=2,
+            el=20,
+            payload={"data": {"text": "B-최종"}, "before": {"type": "MEMO", "data": {"text": "B-1"}}},
+            at=_ts(3),
+        ),
+    ]
+
+    result = compress_events_for_catch_up(events, members={1: "성민", 2: "현준"})
+
+    assert result.lines == [
+        "[#3 10:01 성민 외 1명] 보드에 펜 표시 3회",
+        '[#6 10:03 성민] 메모(el=10) 수정: "A-0" -> "A-최종"',
+        '[#7 10:03 현준] 메모(el=20) 수정: "B-0" -> "B-최종"',
+    ]
+
+
+def test_high_volume_events_stay_within_budget_and_preserve_key_decisions():
+    events: list[MeetingEvent] = []
+    seq = 1
+    # 초반 핵심 결정
+    events.append(
+        MeetingEvent(
+            seq=seq,
+            type="ELEMENT_CREATE",
+            who=1,
+            el=900,
+            payload={"type": "MEMO", "data": {"text": "초반 핵심 결론: 구글 로그인 확정"}},
+            at=_ts(1),
+        )
+    )
+    seq += 1
+
+    # 대량 3,000건(시각 노이즈 + 단문 잡담 + 펜 획 혼합)
+    for i in range(1000):
+        events.append(
+            MeetingEvent(
+                seq=seq,
+                type="ELEMENT_UPDATE",
+                who=1,
+                el=500,
+                payload={"data": {"x": i, "y": i, "z": i}, "before": {"type": "RECT", "data": {"x": i - 1}}},
+                at=_ts(5),
+            )
+        )
+        seq += 1
+        events.append(
+            MeetingEvent(
+                seq=seq,
+                type="CHAT",
+                who=2,
+                payload={"messageId": seq, "content": f"짧은 잡담 {i}"},
+                at=_ts(10),
+            )
+        )
+        seq += 1
+        events.append(
+            MeetingEvent(
+                seq=seq,
+                type="ELEMENT_CREATE",
+                who=1,
+                el=1000 + i,
+                payload={"type": "STROKE", "data": {"points": [[0, 0], [5, 5]]}},
+                at=_ts(12),
+            )
+        )
+        seq += 1
+
+    # 후반 핵심 결론
+    events.append(
+        MeetingEvent(
+            seq=seq,
+            type="CHAT",
+            who=1,
+            payload={"messageId": seq, "content": "후반 최종 확정: 12월 23일 시연 영상 제출"},
+            at=_ts(50),
+        )
+    )
+
+    result = compress_events_for_catch_up(events, members={1: "성민", 2: "현준"})
+
+    assert result.total_events == 3002
+    assert result.compressed_lines <= 450
+    assert len(result.text) <= 32_000
+    assert "초반 핵심 결론: 구글 로그인 확정" in result.text
+    assert "후반 최종 확정: 12월 23일 시연 영상 제출" in result.text

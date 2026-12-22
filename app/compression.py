@@ -1,8 +1,10 @@
-"""캐치업 요약을 위한 의미 중심 이벤트 전처리 및 압축 엔진.
+"""캐치업 요약을 위한 의미 중심 이벤트 전처리 및 대량 압축 엔진.
 
 원시 회의 이벤트(`CHAT`, `ELEMENT_CREATE`, `ELEMENT_UPDATE`, `ELEMENT_DELETE`)에서
 시각적 노이즈(순서 z 변경, 좌표 이동, 크기 조절, 서식 조정, 빈 도형 생성 후 즉시 삭제)를 제거하고,
-연속 편집과 펜 획을 의미 단위로 병합해 LLM이 핵심 논의와 보드 변경만 정확히 파악하도록 만듭니다.
+연속·교차 편집과 펜 획을 의미 단위로 병합합니다.
+또한 수천~1만 건 이상의 대량 이벤트가 들어와도 응답 시간(9초 목표)과 토큰 예산 안에서
+회의 초반부터 후반까지의 핵심 논의가 누락되지 않도록 적응형 2단계 압축을 수행합니다.
 """
 
 from __future__ import annotations
@@ -44,8 +46,21 @@ _VISUAL_NOISE_KEYS = {
 
 # 반복 웃음/자음만 연속 도배될 때만 축약하기 위한 패턴 ("네", "ㅇㅇ", "좋아요" 등 동의 표현은 보존)
 _LAUGH_ONLY_RE = re.compile(r"^[ㅋㅎㅠㅜ!?.~\s]+$")
+_HIGH_SIGNAL_CHAT_RE = re.compile(
+    r"(확정|결정|하기로|정했|정하|할까|어떨까|이슈|보류|삭제|지우|취소|버리|마감|할\s*일|담당|수정|변경|추가|제외|안건|결론|합의|동의|반대|문제|우려|\?)"
+)
+
 _MAX_TEXT_LEN = 180
 _MAX_LABEL_LEN = 28
+
+# 대량 이벤트 적응형 2단계 압축 기준 및 총 예산
+HIGH_VOLUME_LINE_THRESHOLD = 250
+HIGH_VOLUME_CHAR_THRESHOLD = 14_000
+MAX_TOTAL_BUDGET_LINES = 450
+MAX_TOTAL_BUDGET_CHARS = 32_000
+PROTECTED_RECENT_LINES = 120
+_SHORT_CHAT_TURN_MAX_LEN = 40
+_SHORT_CHAT_TURN_MAX_MERGE = 4
 
 
 @dataclass(frozen=True)
@@ -60,7 +75,7 @@ class CompressedEntry:
     text: str
     merged_count: int = 1
     el: int | None = None
-    event_subtype: str = ""  # "CREATE" | "TEXT_UPDATE" | "FILL_UPDATE" | "LINK_UPDATE" | "DELETE" | "STROKE_BURST" | "SHAPE_BURST" | "CHAT" | "OTHER"
+    event_subtype: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
 
 
@@ -72,6 +87,7 @@ class CompressedTimeline:
     total_events: int
     dropped_noise_events: int
     merged_events: int
+    budget_compacted_events: int = 0
 
     @property
     def lines(self) -> list[str]:
@@ -130,7 +146,6 @@ def compress_events_for_catch_up(
             dropped_noise += 1
             continue
 
-        # 승격된 빈 생성은 2개 이벤트가 하나로 합쳐진 것
         if el is not None and empty_create_targets.get(el) == event.seq:
             entry = CompressedEntry(
                 seq=entry.seq,
@@ -146,15 +161,24 @@ def compress_events_for_catch_up(
             )
         raw_entries.append(entry)
 
-    # 3단계: 연속 버스트 병합 (같은 요소 연속 텍스트/색 수정, 연속 펜 획, 연속 빈 도형 배치, 연속 웃음 도배)
-    coalesced, extra_merged = _coalesce_entries(raw_entries, member_names, element_types, element_texts)
+    # 3단계: 채팅 사이 캔버스 구간 내 비인접 동일 요소 수정 병합 (예: 메모 A -> 메모 B -> 메모 A)
+    segment_merged, seg_extra = _coalesce_canvas_segments(raw_entries, member_names)
+    merged_count += seg_extra
+
+    # 4단계: 연속 버스트 병합 (교차 펜 획, 교차 빈 도형, 연속 텍스트/색 수정, 연속 웃음 도배)
+    coalesced, extra_merged = _coalesce_entries(segment_merged, member_names)
     merged_count += extra_merged
 
+    # 5단계: 대량 이벤트 적응형 2단계 압축 (250줄 또는 14,000자 초과 시 자동 적용)
+    final_entries, budget_merged, budget_dropped = _compact_high_volume(coalesced, member_names)
+    merged_count += budget_merged
+
     return CompressedTimeline(
-        entries=coalesced,
+        entries=final_entries,
         total_events=len(ordered),
         dropped_noise_events=dropped_noise,
         merged_events=merged_count,
+        budget_compacted_events=budget_dropped,
     )
 
 
@@ -309,13 +333,12 @@ def _event_to_entry(
                 text=f"{prefix} 보드에 펜 표시 1회",
                 el=el,
                 event_subtype="STROKE_BURST",
-                meta={"count": 1},
+                meta={"count": 1, "actors": [event.who]},
             )
 
         if el_type == "ARROW":
             link_desc = _describe_arrow_links(data, element_texts)
             if not link_desc:
-                # 연결 대상이 없는 단순 화살표 선은 도형 배치로 취급
                 return CompressedEntry(
                     seq=event.seq,
                     end_seq=event.seq,
@@ -325,7 +348,7 @@ def _event_to_entry(
                     text=f"{prefix} 화살표 추가{el_tag}",
                     el=el,
                     event_subtype="SHAPE_BURST",
-                    meta={"shapes": {"화살표": 1}},
+                    meta={"shapes": {"화살표": 1}, "actors": [event.who]},
                 )
             return CompressedEntry(
                 seq=event.seq,
@@ -341,10 +364,13 @@ def _event_to_entry(
         text = _extract_text(data)
         if el_type in _TEXT_ELEMENT_TYPES:
             if not text:
-                # 끝까지 빈 메모/텍스트로 남은 생성은 요약 노이즈
                 return None
             fill = data.get("fill")
-            fill_part = f" (색상={fill})" if isinstance(fill, str) and fill and fill not in {"yellow", "white", "none"} else ""
+            fill_part = (
+                f" (색상={fill})"
+                if isinstance(fill, str) and fill and fill not in {"yellow", "white", "none"}
+                else ""
+            )
             return CompressedEntry(
                 seq=event.seq,
                 end_seq=event.seq,
@@ -379,10 +405,9 @@ def _event_to_entry(
                 text=f"{prefix} 보드 도형 배치: {label} 1개",
                 el=el,
                 event_subtype="SHAPE_BURST",
-                meta={"shapes": {label: 1}},
+                meta={"shapes": {label: 1}, "actors": [event.who]},
             )
 
-        # 알 수 없는 신규 요소 타입은 핵심 텍스트/속성 보존
         extra = _summarize_meaningful_fields(data)
         detail = f": {extra}" if extra else ""
         return CompressedEntry(
@@ -403,17 +428,14 @@ def _event_to_entry(
         el_type = _normalize_type(before.get("type")) or (element_types.get(el, "") if el is not None else "")
         label = _element_label(el_type)
 
-        # 텍스트 변경 판별 (실제 strip 기준 변화가 있을 때만 의미 있음)
         has_text_change = False
         old_text = _extract_text(before_data)
         new_text = _extract_text(data) if "text" in data else old_text
         if "text" in data and new_text != old_text:
             has_text_change = True
 
-        # 화살표 연결 변경 판별
         link_changes = _describe_arrow_link_changes(data, before_data, element_texts)
 
-        # 배경색 변경 판별 (텍스트가 있는 요소나 명시적 강조 색 변경만 유지)
         has_fill_change = False
         old_fill = before_data.get("fill") if isinstance(before_data.get("fill"), str) else ""
         new_fill = data.get("fill") if isinstance(data.get("fill"), str) else ""
@@ -421,7 +443,6 @@ def _event_to_entry(
         if "fill" in data and new_fill and new_fill != old_fill and (target_label_text or el_type in _TEXT_ELEMENT_TYPES):
             has_fill_change = True
 
-        # 알려지지 않은 신규 의미 키 판별 (시각 노이즈 키와 이미 처리한 키 제외)
         unknown_keys = {
             k: v
             for k, v in data.items()
@@ -429,7 +450,6 @@ def _event_to_entry(
         }
 
         if not (has_text_change or link_changes or has_fill_change or unknown_keys):
-            # z 순서, x/y 이동, 크기, 글자 크기, 정렬, 좌표 미세조정 등 순수 시각 노이즈 -> 제거!
             return None
 
         if promoted_create and has_text_change and not link_changes and not unknown_keys:
@@ -475,7 +495,11 @@ def _event_to_entry(
         if unknown_keys:
             parts.append(_summarize_meaningful_fields(unknown_keys))
 
-        subject = f'{label}("{_short_label(target_label_text)}", el={el})' if (not has_text_change and target_label_text and el is not None) else f"{label}{el_tag}"
+        subject = (
+            f'{label}("{_short_label(target_label_text)}", el={el})'
+            if (not has_text_change and target_label_text and el is not None)
+            else f"{label}{el_tag}"
+        )
         verb = "연결 변경" if subtype == "LINK_UPDATE" else "수정"
         return CompressedEntry(
             seq=event.seq,
@@ -526,7 +550,6 @@ def _event_to_entry(
                 event_subtype="DELETE",
             )
 
-        # 텍스트 없는 도형 삭제는 단순 정리 작업으로 간주해 제거
         if el_type in _SHAPE_ELEMENT_TYPES or el_type in _TEXT_ELEMENT_TYPES:
             return None
 
@@ -541,7 +564,6 @@ def _event_to_entry(
             event_subtype="DELETE",
         )
 
-    # 향후 신규 이벤트 타입은 그대로 보존
     extra = _summarize_meaningful_fields(payload)
     detail = f": {extra}" if extra else ""
     return CompressedEntry(
@@ -556,14 +578,174 @@ def _event_to_entry(
     )
 
 
+def _coalesce_canvas_segments(
+    entries: Sequence[CompressedEntry],
+    members: Mapping[int, str],
+) -> tuple[list[CompressedEntry], int]:
+    """채팅 사이의 캔버스 전용 구간에서 서로 다른 요소 편집이 번갈아 일어나도 같은 요소의 중복 수정을 합칩니다."""
+    result: list[CompressedEntry] = []
+    merged = 0
+    segment: list[CompressedEntry] = []
+
+    def flush_segment() -> None:
+        nonlocal merged
+        if not segment:
+            return
+        compacted, seg_merged = _compact_single_canvas_segment(segment, members)
+        result.extend(compacted)
+        merged += seg_merged
+        segment.clear()
+
+    for entry in entries:
+        if entry.kind == "CHAT":
+            flush_segment()
+            result.append(entry)
+        else:
+            segment.append(entry)
+    flush_segment()
+    return result, merged
+
+
+def _compact_single_canvas_segment(
+    segment: Sequence[CompressedEntry],
+    members: Mapping[int, str],
+) -> tuple[list[CompressedEntry], int]:
+    """단일 캔버스 구간에서 같은 요소(el)에 대한 반복 텍스트/색상 변경을 최종 순변화로 통합합니다."""
+    if len(segment) <= 1:
+        return list(segment), 0
+
+    output: list[CompressedEntry | None] = []
+    # (el, subtype_group) -> output index
+    active_text_slot: dict[int, int] = {}
+    active_fill_slot: dict[int, int] = {}
+    merged = 0
+
+    for cur in segment:
+        el = cur.el
+        if el is not None and cur.event_subtype in {"CREATE", "TEXT_UPDATE"} and "label" in cur.meta:
+            prev_idx = active_text_slot.get(el)
+            if prev_idx is not None and output[prev_idx] is not None:
+                prev = output[prev_idx]
+                assert prev is not None
+                if prev.event_subtype == "CREATE" and cur.event_subtype == "TEXT_UPDATE":
+                    final_text = str(cur.meta.get("after_text", ""))
+                    label = str(prev.meta.get("label") or cur.meta.get("label") or "메모")
+                    actor = _format_actor(cur.who, members)
+                    output[prev_idx] = None
+                    output.append(
+                        CompressedEntry(
+                            seq=cur.seq,
+                            end_seq=cur.end_seq,
+                            kind="CANVAS",
+                            who=cur.who,
+                            at=cur.at,
+                            text=f'{_prefix(cur.seq, cur.at, actor)} {label} 추가(el={el}): "{_truncate(final_text)}"',
+                            merged_count=prev.merged_count + cur.merged_count,
+                            el=el,
+                            event_subtype="CREATE",
+                            meta={"text": final_text, "label": label},
+                        )
+                    )
+                    active_text_slot[el] = len(output) - 1
+                    merged += 1
+                    continue
+                if prev.event_subtype == "TEXT_UPDATE" and cur.event_subtype == "TEXT_UPDATE":
+                    initial_before = str(prev.meta.get("before_text", ""))
+                    final_after = str(cur.meta.get("after_text", ""))
+                    label = str(cur.meta.get("label") or prev.meta.get("label") or "메모")
+                    output[prev_idx] = None
+                    if initial_before == final_after:
+                        active_text_slot.pop(el, None)
+                        merged += 2
+                        continue
+                    actor = _format_actor(cur.who, members)
+                    diff_text = (
+                        f'"{_truncate(initial_before)}" -> "{_truncate(final_after)}"'
+                        if initial_before
+                        else f'"{_truncate(final_after)}" 입력'
+                    )
+                    output.append(
+                        CompressedEntry(
+                            seq=cur.seq,
+                            end_seq=cur.end_seq,
+                            kind="CANVAS",
+                            who=cur.who,
+                            at=cur.at,
+                            text=f"{_prefix(cur.seq, cur.at, actor)} {label}(el={el}) 수정: {diff_text}",
+                            merged_count=prev.merged_count + cur.merged_count,
+                            el=el,
+                            event_subtype="TEXT_UPDATE",
+                            meta={"before_text": initial_before, "after_text": final_after, "label": label},
+                        )
+                    )
+                    active_text_slot[el] = len(output) - 1
+                    merged += 1
+                    continue
+            output.append(cur)
+            active_text_slot[el] = len(output) - 1
+            continue
+
+        if el is not None and cur.event_subtype == "FILL_UPDATE":
+            prev_idx = active_fill_slot.get(el)
+            if prev_idx is not None and output[prev_idx] is not None:
+                prev = output[prev_idx]
+                assert prev is not None
+                initial_fill = str(prev.meta.get("before_fill", ""))
+                final_fill = str(cur.meta.get("after_fill", ""))
+                label = str(cur.meta.get("label") or prev.meta.get("label") or "메모")
+                target_text = str(cur.meta.get("target_text") or prev.meta.get("target_text") or "")
+                output[prev_idx] = None
+                if initial_fill == final_fill:
+                    active_fill_slot.pop(el, None)
+                    merged += 2
+                    continue
+                actor = _format_actor(cur.who, members)
+                subject = (
+                    f'{label}("{_short_label(target_text)}", el={el})'
+                    if target_text
+                    else f"{label}(el={el})"
+                )
+                fill_change = f"{initial_fill} -> {final_fill}" if initial_fill else final_fill
+                output.append(
+                    CompressedEntry(
+                        seq=cur.seq,
+                        end_seq=cur.end_seq,
+                        kind="CANVAS",
+                        who=cur.who,
+                        at=cur.at,
+                        text=f"{_prefix(cur.seq, cur.at, actor)} {subject} 수정: 색상 변경({fill_change})",
+                        merged_count=prev.merged_count + cur.merged_count,
+                        el=el,
+                        event_subtype="FILL_UPDATE",
+                        meta={
+                            "before_fill": initial_fill,
+                            "after_fill": final_fill,
+                            "label": label,
+                            "target_text": target_text,
+                        },
+                    )
+                )
+                active_fill_slot[el] = len(output) - 1
+                merged += 1
+                continue
+            output.append(cur)
+            active_fill_slot[el] = len(output) - 1
+            continue
+
+        # DELETE나 다른 유형이 오면 해당 요소의 이전 텍스트/색 슬롯은 종료
+        if el is not None and cur.event_subtype == "DELETE":
+            active_text_slot.pop(el, None)
+            active_fill_slot.pop(el, None)
+        output.append(cur)
+
+    return [item for item in output if item is not None], merged
+
+
 def _coalesce_entries(
     entries: Sequence[CompressedEntry],
     members: Mapping[int, str],
-    element_types: Mapping[int, str],
-    element_texts: Mapping[int, str],
 ) -> tuple[list[CompressedEntry], int]:
-    """연속된 동일 성격의 이벤트를 하나의 간결한 의미 단위로 병합합니다."""
-    del element_types, element_texts
+    """연속된 동일 성격의 이벤트(다중 사용자 교차 펜/도형 버스트 포함)를 하나의 의미 단위로 병합합니다."""
     result: list[CompressedEntry] = []
     merged = 0
 
@@ -574,150 +756,50 @@ def _coalesce_entries(
 
         prev = result[-1]
 
-        # 1) 같은 작성자의 연속 펜 표시 버스트 병합
-        if prev.event_subtype == "STROKE_BURST" and cur.event_subtype == "STROKE_BURST" and prev.who == cur.who:
+        # 1) 연속 펜 표시 버스트 병합 (여러 사용자가 동시에 번갈아 그려도 하나로 병합)
+        if prev.event_subtype == "STROKE_BURST" and cur.event_subtype == "STROKE_BURST":
             total = int(prev.meta.get("count", 1)) + int(cur.meta.get("count", 1))
-            actor = _format_actor(cur.who, members)
+            actors = _merge_actor_ids(prev.meta.get("actors"), cur.meta.get("actors"), prev.who, cur.who)
+            actor_label = _format_actors(actors, members)
             result[-1] = CompressedEntry(
                 seq=cur.seq,
                 end_seq=cur.end_seq,
                 kind="CANVAS",
                 who=cur.who,
                 at=cur.at,
-                text=f"{_prefix(cur.seq, cur.at, actor)} 보드에 펜 표시 {total}회",
+                text=f"{_prefix(cur.seq, cur.at, actor_label)} 보드에 펜 표시 {total}회",
                 merged_count=prev.merged_count + cur.merged_count,
                 el=cur.el,
                 event_subtype="STROKE_BURST",
-                meta={"count": total},
+                meta={"count": total, "actors": actors},
             )
             merged += 1
             continue
 
-        # 2) 같은 작성자의 연속 빈 도형 배치 병합
-        if prev.event_subtype == "SHAPE_BURST" and cur.event_subtype == "SHAPE_BURST" and prev.who == cur.who:
+        # 2) 연속 빈 도형 배치 병합 (여러 사용자 교차 배치 포함)
+        if prev.event_subtype == "SHAPE_BURST" and cur.event_subtype == "SHAPE_BURST":
             shapes = dict(prev.meta.get("shapes", {}))
             for name, cnt in cur.meta.get("shapes", {}).items():
                 shapes[name] = shapes.get(name, 0) + cnt
+            actors = _merge_actor_ids(prev.meta.get("actors"), cur.meta.get("actors"), prev.who, cur.who)
+            actor_label = _format_actors(actors, members)
             summary = ", ".join(f"{name} {cnt}개" for name, cnt in shapes.items())
-            actor = _format_actor(cur.who, members)
             result[-1] = CompressedEntry(
                 seq=cur.seq,
                 end_seq=cur.end_seq,
                 kind="CANVAS",
                 who=cur.who,
                 at=cur.at,
-                text=f"{_prefix(cur.seq, cur.at, actor)} 보드 도형 배치: {summary}",
+                text=f"{_prefix(cur.seq, cur.at, actor_label)} 보드 도형 배치: {summary}",
                 merged_count=prev.merged_count + cur.merged_count,
                 el=cur.el,
                 event_subtype="SHAPE_BURST",
-                meta={"shapes": shapes},
+                meta={"shapes": shapes, "actors": actors},
             )
             merged += 1
             continue
 
-        # 3) 같은 요소 생성 직후 같은 작성자의 연속 텍스트 다듬기 -> CREATE에 최종 문구 반영
-        if (
-            prev.event_subtype == "CREATE"
-            and cur.event_subtype == "TEXT_UPDATE"
-            and prev.el is not None
-            and prev.el == cur.el
-            and prev.who == cur.who
-        ):
-            final_text = str(cur.meta.get("after_text", ""))
-            label = str(prev.meta.get("label") or cur.meta.get("label") or "메모")
-            actor = _format_actor(cur.who, members)
-            result[-1] = CompressedEntry(
-                seq=cur.seq,
-                end_seq=cur.end_seq,
-                kind="CANVAS",
-                who=cur.who,
-                at=cur.at,
-                text=f'{_prefix(cur.seq, cur.at, actor)} {label} 추가(el={cur.el}): "{_truncate(final_text)}"',
-                merged_count=prev.merged_count + cur.merged_count,
-                el=cur.el,
-                event_subtype="CREATE",
-                meta={"text": final_text, "label": label},
-            )
-            merged += 1
-            continue
-
-        # 4) 같은 요소에 대한 같은 작성자의 연속 텍스트 수정 -> 최초 before -> 최종 after 1줄로 병합
-        if (
-            prev.event_subtype == "TEXT_UPDATE"
-            and cur.event_subtype == "TEXT_UPDATE"
-            and prev.el is not None
-            and prev.el == cur.el
-            and prev.who == cur.who
-        ):
-            initial_before = str(prev.meta.get("before_text", ""))
-            final_after = str(cur.meta.get("after_text", ""))
-            label = str(cur.meta.get("label") or prev.meta.get("label") or "메모")
-            actor = _format_actor(cur.who, members)
-            if initial_before == final_after:
-                # 고쳤다가 원래 문구로 되돌린 경우: 순변화 없음 -> 이전 항목까지 제거
-                result.pop()
-                merged += 2
-                continue
-            diff_text = (
-                f'"{_truncate(initial_before)}" -> "{_truncate(final_after)}"'
-                if initial_before
-                else f'"{_truncate(final_after)}" 입력'
-            )
-            result[-1] = CompressedEntry(
-                seq=cur.seq,
-                end_seq=cur.end_seq,
-                kind="CANVAS",
-                who=cur.who,
-                at=cur.at,
-                text=f"{_prefix(cur.seq, cur.at, actor)} {label}(el={cur.el}) 수정: {diff_text}",
-                merged_count=prev.merged_count + cur.merged_count,
-                el=cur.el,
-                event_subtype="TEXT_UPDATE",
-                meta={"before_text": initial_before, "after_text": final_after, "label": label},
-            )
-            merged += 1
-            continue
-
-        # 5) 같은 요소의 연속 배경색 시험 변경 (예: yellow -> blue -> green) -> 최초 -> 최종 1줄로 병합
-        if (
-            prev.event_subtype == "FILL_UPDATE"
-            and cur.event_subtype == "FILL_UPDATE"
-            and prev.el is not None
-            and prev.el == cur.el
-            and prev.who == cur.who
-        ):
-            initial_fill = str(prev.meta.get("before_fill", ""))
-            final_fill = str(cur.meta.get("after_fill", ""))
-            label = str(cur.meta.get("label") or prev.meta.get("label") or "메모")
-            target_text = str(cur.meta.get("target_text") or prev.meta.get("target_text") or "")
-            if initial_fill == final_fill:
-                result.pop()
-                merged += 2
-                continue
-            actor = _format_actor(cur.who, members)
-            subject = f'{label}("{_short_label(target_text)}", el={cur.el})' if target_text else f"{label}(el={cur.el})"
-            fill_change = f"{initial_fill} -> {final_fill}" if initial_fill else final_fill
-            result[-1] = CompressedEntry(
-                seq=cur.seq,
-                end_seq=cur.end_seq,
-                kind="CANVAS",
-                who=cur.who,
-                at=cur.at,
-                text=f"{_prefix(cur.seq, cur.at, actor)} {subject} 수정: 색상 변경({fill_change})",
-                merged_count=prev.merged_count + cur.merged_count,
-                el=cur.el,
-                event_subtype="FILL_UPDATE",
-                meta={
-                    "before_fill": initial_fill,
-                    "after_fill": final_fill,
-                    "label": label,
-                    "target_text": target_text,
-                },
-            )
-            merged += 1
-            continue
-
-        # 6) 같은 작성자의 연속 웃음/기호 도배만 1줄로 축약 ("네", "ㅇㅇ", "좋아요" 등은 보존)
+        # 3) 같은 작성자의 연속 웃음/기호 도배만 1줄로 축약 ("네", "ㅇㅇ", "좋아요" 등은 보존)
         if (
             prev.event_subtype == "CHAT"
             and cur.event_subtype == "CHAT"
@@ -731,6 +813,185 @@ def _coalesce_entries(
         result.append(cur)
 
     return result, merged
+
+
+def _compact_high_volume(
+    entries: Sequence[CompressedEntry],
+    members: Mapping[int, str],
+) -> tuple[list[CompressedEntry], int, int]:
+    """초대량 이벤트 입력에서도 응답 시간과 토큰 예산 안에서 전체 회의 흐름을 보존하기 위한 2단계 압축."""
+    total_chars = sum(len(entry.text) + 1 for entry in entries)
+    if len(entries) <= HIGH_VOLUME_LINE_THRESHOLD and total_chars <= HIGH_VOLUME_CHAR_THRESHOLD:
+        return list(entries), 0, 0
+
+    merged = 0
+    dropped = 0
+
+    # 2-A) 대량 입력에서는 저신호 펜/빈 도형 버스트와 단순 웃음 채팅을 먼저 정리
+    filtered: list[CompressedEntry] = []
+    for entry in entries:
+        if entry.event_subtype in {"STROKE_BURST", "SHAPE_BURST"}:
+            dropped += entry.merged_count
+            continue
+        if entry.event_subtype == "CHAT" and _LAUGH_ONLY_RE.match(str(entry.meta.get("content", ""))):
+            dropped += entry.merged_count
+            continue
+        filtered.append(entry)
+
+    # 2-B) 같은 화자의 연속 단문 채팅(<=40자)을 최대 4건씩 한 턴으로 병합 (발화 맥락 보존 + 줄 수 대폭 절감)
+    turn_merged: list[CompressedEntry] = []
+    for cur in filtered:
+        if turn_merged and _can_merge_short_chat_turn(turn_merged[-1], cur):
+            prev = turn_merged[-1]
+            turn_count = int(prev.meta.get("turn_count", 1)) + 1
+            prev_content = str(prev.meta.get("content", ""))
+            cur_content = str(cur.meta.get("content", ""))
+            combined = f"{prev_content} / {cur_content}"
+            actor = _format_actor(cur.who, members)
+            turn_merged[-1] = CompressedEntry(
+                seq=cur.seq,
+                end_seq=cur.end_seq,
+                kind="CHAT",
+                who=cur.who,
+                at=cur.at,
+                text=f'{_prefix(cur.seq, cur.at, actor)} 채팅: "{_truncate(combined)}"',
+                merged_count=prev.merged_count + cur.merged_count,
+                event_subtype="CHAT",
+                meta={"content": combined, "turn_count": turn_count},
+            )
+            merged += 1
+        else:
+            turn_merged.append(cur)
+
+    # 2-C) 그래도 총 예산(450줄 / 32,000자)을 넘으면 최신 구간은 그대로 보존하고,
+    # 앞쪽 장기 이력은 보드 변경·결정/질문 신호 채팅을 우선 선별해 전 구간 균등 보존
+    total_chars = sum(len(entry.text) + 1 for entry in turn_merged)
+    if len(turn_merged) <= MAX_TOTAL_BUDGET_LINES and total_chars <= MAX_TOTAL_BUDGET_CHARS:
+        return turn_merged, merged, dropped
+
+    tail_size = min(PROTECTED_RECENT_LINES, len(turn_merged))
+    head = turn_merged[:-tail_size] if tail_size < len(turn_merged) else []
+    tail = turn_merged[-tail_size:] if tail_size > 0 else []
+
+    tail_chars = sum(len(entry.text) + 1 for entry in tail)
+    head_line_budget = max(0, MAX_TOTAL_BUDGET_LINES - len(tail))
+    head_char_budget = max(0, MAX_TOTAL_BUDGET_CHARS - tail_chars)
+
+    selected_head, head_dropped = _select_high_signal_head(head, head_line_budget, head_char_budget)
+    dropped += head_dropped
+    return selected_head + tail, merged, dropped
+
+
+def _can_merge_short_chat_turn(prev: CompressedEntry, cur: CompressedEntry) -> bool:
+    if prev.event_subtype != "CHAT" or cur.event_subtype != "CHAT":
+        return False
+    if prev.who != cur.who:
+        return False
+    if int(prev.meta.get("turn_count", 1)) >= _SHORT_CHAT_TURN_MAX_MERGE:
+        return False
+    prev_content = str(prev.meta.get("content", ""))
+    cur_content = str(cur.meta.get("content", ""))
+    if len(cur_content) > _SHORT_CHAT_TURN_MAX_LEN:
+        return False
+    if len(prev_content) + len(cur_content) + 3 > _MAX_TEXT_LEN:
+        return False
+    if prev.at is not None and cur.at is not None:
+        if abs((cur.at - prev.at).total_seconds()) > 120:
+            return False
+    return True
+
+
+def _select_high_signal_head(
+    head: Sequence[CompressedEntry],
+    line_budget: int,
+    char_budget: int,
+) -> tuple[list[CompressedEntry], int]:
+    """장기 회의 앞 구간에서 중요도 순(보드 핵심 변경 > 결정/질문 채팅 > 일반 채팅)으로 예산 내 선별합니다."""
+    if not head or line_budget <= 0 or char_budget <= 0:
+        return [], sum(entry.merged_count for entry in head)
+
+    scored: list[tuple[int, int, CompressedEntry]] = []
+    for idx, entry in enumerate(head):
+        scored.append((_signal_priority(entry), idx, entry))
+
+    # 우선순위 높은 항목 먼저 고르되, 같은 우선순위 내에서는 전 구간 균등 분포를 위해 인덱스 기준 처리
+    by_priority: dict[int, list[tuple[int, CompressedEntry]]] = {}
+    for priority, idx, entry in scored:
+        by_priority.setdefault(priority, []).append((idx, entry))
+
+    chosen_indices: set[int] = set()
+    used_lines = 0
+    used_chars = 0
+
+    for priority in sorted(by_priority.keys(), reverse=True):
+        group = by_priority[priority]
+        if used_lines >= line_budget or used_chars >= char_budget:
+            break
+
+        remaining_lines = line_budget - used_lines
+        if len(group) > remaining_lines:
+            # 같은 중요도 그룹이 남은 줄 수보다 많으면 시간축에서 균등 샘플링해 초반·중반 모두 보존
+            step = len(group) / remaining_lines
+            candidates = [group[int(i * step)] for i in range(remaining_lines)]
+        else:
+            candidates = group
+
+        for idx, entry in candidates:
+            entry_chars = len(entry.text) + 1
+            if used_lines + 1 > line_budget or used_chars + entry_chars > char_budget:
+                continue
+            chosen_indices.add(idx)
+            used_lines += 1
+            used_chars += entry_chars
+
+    selected = [entry for idx, entry in enumerate(head) if idx in chosen_indices]
+    dropped = sum(entry.merged_count for idx, entry in enumerate(head) if idx not in chosen_indices)
+    return selected, dropped
+
+
+def _signal_priority(entry: CompressedEntry) -> int:
+    if entry.kind == "CANVAS":
+        if entry.event_subtype in {"CREATE", "TEXT_UPDATE", "DELETE", "LINK_UPDATE"}:
+            return 4
+        return 2
+    content = str(entry.meta.get("content", ""))
+    if _HIGH_SIGNAL_CHAT_RE.search(content):
+        return 3
+    if len(content) >= 20:
+        return 2
+    return 1
+
+
+def _merge_actor_ids(
+    prev_actors: Any,
+    cur_actors: Any,
+    prev_who: int | None,
+    cur_who: int | None,
+) -> list[int | None]:
+    seen: list[int | None] = []
+    sources: list[Any] = []
+    if isinstance(prev_actors, list):
+        sources.extend(prev_actors)
+    else:
+        sources.append(prev_who)
+    if isinstance(cur_actors, list):
+        sources.extend(cur_actors)
+    else:
+        sources.append(cur_who)
+    for actor in sources:
+        if actor not in seen:
+            seen.append(actor)
+    return seen
+
+
+def _format_actors(actors: Sequence[int | None], members: Mapping[int, str]) -> str:
+    unique = [a for a in actors if a is not None]
+    if not unique:
+        return "알 수 없음"
+    first = _format_actor(unique[0], members)
+    if len(unique) == 1:
+        return first
+    return f"{first} 외 {len(unique) - 1}명"
 
 
 def _describe_arrow_links(data: Mapping[str, Any], element_texts: Mapping[int, str]) -> str:

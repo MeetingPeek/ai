@@ -27,12 +27,13 @@ from app.schemas import (
     SourceRef,
 )
 from app.sse import SseEvent
-from app.timeline import latest_seq, validate_sources
 
 SINGLE_CALL_MAX_LINES = 180
 SINGLE_CALL_MAX_CHARS = 10_000
-CHUNK_TARGET_LINES = 110
+CHUNK_TARGET_LINES = 100
+CHUNK_MAX_CHARS = 7_500
 MAX_CHUNKS = 5
+MAX_MAP_CONCURRENCY = 4
 
 _VALID_CATEGORIES: set[str] = {"DECISION", "CHANGE", "DISCUSSION", "OPEN"}
 
@@ -95,7 +96,8 @@ async def stream_catch_up(
         )
         return
 
-    until_seq = latest_seq(request.events)
+    by_seq = {event.seq: event for event in request.events}
+    until_seq = max(by_seq)
     compressed = compress_events_for_catch_up(
         request.events,
         members=request.members,
@@ -111,6 +113,7 @@ async def stream_catch_up(
                 "compressedLines": 0,
                 "droppedNoiseEvents": compressed.dropped_noise_events,
                 "mergedEvents": compressed.merged_events,
+                "budgetCompactedEvents": compressed.budget_compacted_events,
                 "strategy": "noise_only",
                 "empty": True,
                 "message": "화면 배치 조정 외에 요약할 주요 논의나 내용 변경이 없습니다.",
@@ -119,10 +122,10 @@ async def stream_catch_up(
         return
 
     if _should_use_hierarchical(compressed):
-        headline, items = await _summarize_hierarchical(request, compressed, provider)
+        headline, items = await _summarize_hierarchical(request, compressed, by_seq, provider)
         strategy = "hierarchical"
     else:
-        headline, items = await _summarize_single(request, compressed, provider)
+        headline, items = await _summarize_single(request, compressed, by_seq, provider)
         strategy = "single"
 
     if items and headline:
@@ -138,6 +141,7 @@ async def stream_catch_up(
         "compressedLines": compressed.compressed_lines,
         "droppedNoiseEvents": compressed.dropped_noise_events,
         "mergedEvents": compressed.merged_events,
+        "budgetCompactedEvents": compressed.budget_compacted_events,
         "strategy": strategy,
         "empty": len(items) == 0,
     }
@@ -156,6 +160,7 @@ def _should_use_hierarchical(compressed: CompressedTimeline) -> bool:
 async def _summarize_single(
     request: CatchUpRequest,
     compressed: CompressedTimeline,
+    by_seq: Mapping[int, MeetingEvent],
     provider: LLMProvider,
 ) -> tuple[str | None, list[CatchUpItem]]:
     system_prompt = _build_single_system_prompt(request.maxItems)
@@ -169,30 +174,34 @@ async def _summarize_single(
         )
     )
     headline, raw_items = _extract_raw_payload(response.parsed, response.text)
-    return headline, _verify_and_enrich_items(raw_items, request.events, request.members, request.maxItems)
+    return headline, _verify_and_enrich_items(raw_items, by_seq, request.members, request.maxItems)
 
 
 async def _summarize_hierarchical(
     request: CatchUpRequest,
     compressed: CompressedTimeline,
+    by_seq: Mapping[int, MeetingEvent],
     provider: LLMProvider,
 ) -> tuple[str | None, list[CatchUpItem]]:
     chunks = _split_entries_into_chunks(compressed.entries)
     per_chunk_max = max(3, min(5, request.maxItems))
+    semaphore = asyncio.Semaphore(MAX_MAP_CONCURRENCY)
 
-    # Map 단계: 시간 구간별 병렬 요약
-    chunk_tasks = [
-        _summarize_chunk(
-            meeting_title=request.meetingTitle,
-            chunk_index=idx + 1,
-            total_chunks=len(chunks),
-            chunk_entries=chunk,
-            max_items=per_chunk_max,
-            provider=provider,
-        )
-        for idx, chunk in enumerate(chunks)
-    ]
-    chunk_results = await asyncio.gather(*chunk_tasks)
+    async def run_chunk(idx: int, chunk: list[CompressedEntry]) -> tuple[str | None, list[dict[str, Any]]]:
+        async with semaphore:
+            return await _summarize_chunk(
+                meeting_title=request.meetingTitle,
+                chunk_index=idx + 1,
+                total_chunks=len(chunks),
+                chunk_entries=chunk,
+                max_items=per_chunk_max,
+                provider=provider,
+            )
+
+    # Map 단계: 시간 구간별 동시성 제한 병렬 요약
+    chunk_results = await asyncio.gather(
+        *(run_chunk(idx, chunk) for idx, chunk in enumerate(chunks))
+    )
 
     verified_map_items: list[CatchUpItem] = []
     fallback_headline: str | None = None
@@ -200,7 +209,7 @@ async def _summarize_hierarchical(
         if chunk_headline:
             fallback_headline = chunk_headline
         verified_map_items.extend(
-            _verify_and_enrich_items(raw_chunk_items, request.events, request.members, per_chunk_max)
+            _verify_and_enrich_items(raw_chunk_items, by_seq, request.members, per_chunk_max)
         )
 
     if not verified_map_items:
@@ -231,7 +240,7 @@ async def _summarize_hierarchical(
     )
     reduced_headline, reduced_raw = _extract_raw_payload(reduce_response.parsed, reduce_response.text)
     reduced_verified = _verify_and_enrich_items(
-        reduced_raw, request.events, request.members, request.maxItems
+        reduced_raw, by_seq, request.members, request.maxItems
     )
 
     # Reduce가 비정상적으로 비면 검증된 Map 결과로 안전하게 폴백
@@ -265,12 +274,42 @@ async def _summarize_chunk(
 
 
 def _split_entries_into_chunks(entries: Sequence[CompressedEntry]) -> list[list[CompressedEntry]]:
+    """줄 수와 글자 수 예산을 모두 고려해 시간순 균등 청크(최대 MAX_CHUNKS개)로 분할합니다."""
     total = len(entries)
     if total == 0:
         return []
-    chunk_count = min(MAX_CHUNKS, max(2, math.ceil(total / CHUNK_TARGET_LINES)))
-    chunk_size = math.ceil(total / chunk_count)
-    return [list(entries[i : i + chunk_size]) for i in range(0, total, chunk_size)]
+
+    total_chars = sum(len(entry.text) + 1 for entry in entries)
+    by_lines = math.ceil(total / CHUNK_TARGET_LINES)
+    by_chars = math.ceil(total_chars / CHUNK_MAX_CHARS)
+    chunk_count = min(MAX_CHUNKS, max(2, by_lines, by_chars))
+    target_chars = max(1, math.ceil(total_chars / chunk_count))
+
+    chunks: list[list[CompressedEntry]] = []
+    current: list[CompressedEntry] = []
+    current_chars = 0
+
+    for idx, entry in enumerate(entries):
+        remaining_entries = total - idx
+        remaining_chunks = chunk_count - len(chunks)
+        entry_len = len(entry.text) + 1
+
+        if (
+            current
+            and remaining_chunks > 1
+            and (current_chars + entry_len > target_chars or len(current) >= CHUNK_TARGET_LINES)
+            and remaining_entries >= remaining_chunks - 1
+        ):
+            chunks.append(current)
+            current = []
+            current_chars = 0
+
+        current.append(entry)
+        current_chars += entry_len
+
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def _build_single_system_prompt(max_items: int) -> str:
@@ -343,11 +382,10 @@ def _extract_raw_payload(
 
 def _verify_and_enrich_items(
     raw_items: Sequence[Mapping[str, Any]],
-    events: Sequence[MeetingEvent],
+    by_seq: Mapping[int, MeetingEvent],
     members: Mapping[int, str],
     max_items: int,
 ) -> list[CatchUpItem]:
-    by_seq = {event.seq: event for event in events}
     verified_items: list[CatchUpItem] = []
 
     for raw in raw_items:
@@ -356,7 +394,7 @@ def _verify_and_enrich_items(
             continue
 
         candidate_refs = _extract_source_refs(raw)
-        valid_refs = validate_sources(candidate_refs, events)
+        valid_refs = _validate_sources_fast(candidate_refs, by_seq)
         if not valid_refs:
             # 근거가 하나도 검증되지 않은 항목은 환각 방지를 위해 제외(NFR-06)
             continue
@@ -368,6 +406,27 @@ def _verify_and_enrich_items(
         )
 
     return _dedupe_and_sort_items(verified_items, max_items)
+
+
+def _validate_sources_fast(
+    sources: Sequence[SourceRef],
+    by_seq: Mapping[int, MeetingEvent],
+) -> list[SourceRef]:
+    """대량 이벤트(수천~1만 건)에서도 O(1) 조회로 `validate_sources`와 동일한 검증을 수행합니다."""
+    verified: list[SourceRef] = []
+    seen: set[int] = set()
+    for source in sources:
+        event = by_seq.get(source.seq)
+        if event is None or source.seq in seen:
+            continue
+        seen.add(source.seq)
+        message_id: int | None = None
+        if event.type == "CHAT":
+            raw_id = event.payload.get("messageId")
+            if isinstance(raw_id, int):
+                message_id = raw_id
+        verified.append(SourceRef(seq=source.seq, messageId=message_id))
+    return verified
 
 
 def _dedupe_and_sort_items(items: Sequence[CatchUpItem], max_items: int) -> list[CatchUpItem]:

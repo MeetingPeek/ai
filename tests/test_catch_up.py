@@ -320,3 +320,93 @@ def test_catch_up_works_with_default_stub_provider(monkeypatch):
     assert frames[2][0] == "done"
     assert frames[2][1]["untilSeq"] == 5
     get_settings.cache_clear()
+
+
+def test_catch_up_handles_massive_unbounded_events_within_chunk_budget(monkeypatch):
+    monkeypatch.delenv("INTERNAL_API_TOKEN", raising=False)
+    get_settings.cache_clear()
+    app = create_app()
+
+    # back에서 afterSeq 명시 시 1,000건 제한 없이 대량 이벤트(2,500건)를 보낸 상황
+    events = [
+        {
+            "seq": 1,
+            "type": "ELEMENT_CREATE",
+            "who": 1,
+            "el": 1,
+            "payload": {"type": "MEMO", "data": {"text": "초반 안건 확정"}},
+            "at": "2026-12-22T10:00:00+09:00",
+        }
+    ]
+    for i in range(2, 2500):
+        if i % 2 == 0:
+            events.append(
+                {
+                    "seq": i,
+                    "type": "CHAT",
+                    "who": 1 if i % 4 == 0 else 2,
+                    "el": None,
+                    "payload": {"messageId": i, "content": f"긴 회의 안건 {i}에 대한 세부 논의 메시지입니다."},
+                    "at": "2026-12-22T10:15:00+09:00",
+                }
+            )
+        else:
+            events.append(
+                {
+                    "seq": i,
+                    "type": "ELEMENT_UPDATE",
+                    "who": 1,
+                    "el": 1,
+                    "payload": {"data": {"x": i, "z": i}, "before": {"type": "MEMO", "data": {"text": "초반 안건 확정"}}},
+                    "at": "2026-12-22T10:15:00+09:00",
+                }
+            )
+    events.append(
+        {
+            "seq": 2500,
+            "type": "CHAT",
+            "who": 2,
+            "el": None,
+            "payload": {"messageId": 2500, "content": "마지막 결론으로 모두 동의하고 확정했습니다."},
+            "at": "2026-12-22T11:30:00+09:00",
+        }
+    )
+
+    chunk_prompt_lengths: list[int] = []
+
+    def responder(req: LLMRequest, call_idx: int) -> LLMResponse:
+        if "구간별 중간 요약" in req.user_prompt:
+            parsed = {
+                "headline": "초반 안건부터 마지막 결론까지 모두 확정했어요.",
+                "items": [
+                    {"category": "DECISION", "summary": "초반 안건과 마지막 결론을 확정했어요.", "sourceSeqs": [1, 2500]},
+                ],
+            }
+            return LLMResponse(text=json.dumps(parsed, ensure_ascii=False), parsed=parsed, model="gpt-4o-mini")
+        chunk_prompt_lengths.append(len(req.user_prompt))
+        anchor = 1 if call_idx == 1 else 2500
+        parsed = {
+            "headline": f"구간 {call_idx} 요약",
+            "items": [{"category": "DISCUSSION", "summary": f"구간 {call_idx} 핵심", "sourceSeqs": [anchor]}],
+        }
+        return LLMResponse(text=json.dumps(parsed, ensure_ascii=False), parsed=parsed, model="gpt-4o-mini")
+
+    fake = FakeProvider(responder)
+    app.dependency_overrides[get_llm_provider] = lambda: fake
+
+    res = _post_catch_up(app, {"meetingId": 99, "events": events, "members": {"1": "성민", "2": "현준"}})
+    assert res.status_code == 200
+    frames = _parse_sse(res.text)
+
+    # 최대 5 Map + 1 Reduce = 6회 이하 호출, 각 Map 청크는 예산 내로 제한
+    assert 2 <= len(chunk_prompt_lengths) <= 5
+    assert all(length <= 9_000 for length in chunk_prompt_lengths)
+    assert frames[0] == ("headline", {"headline": "초반 안건부터 마지막 결론까지 모두 확정했어요."})
+    assert frames[1][0] == "item"
+    assert [s["seq"] for s in frames[1][1]["sources"]] == [1, 2500]
+    done = frames[2][1]
+    assert done["strategy"] == "hierarchical"
+    assert done["totalEvents"] == 2500
+    assert done["untilSeq"] == 2500
+    assert done["droppedNoiseEvents"] >= 1200
+    assert done["budgetCompactedEvents"] > 0
