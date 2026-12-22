@@ -15,7 +15,7 @@ from app.errors import ai_timeout, ai_unavailable
 from app.llm.base import LLMRequest, LLMResponse
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
-_FIXED_TEMPERATURE_PREFIXES = ("gpt-5", "o1", "o3", "o4")
+_FIXED_TEMPERATURE_PREFIXES = ("gpt-5", "gpt-6-luna", "o1", "o3", "o4")
 
 
 def _build_system_prompt(system_prompt: str, response_schema: dict[str, Any] | None) -> str:

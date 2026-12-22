@@ -38,7 +38,8 @@ def test_create_llm_provider_supports_all_gms_families_and_requires_api_key():
         assert instance.name == provider_name
 
 
-def test_openai_provider_sends_gms_request_and_parses_json():
+@pytest.mark.parametrize("model", ["gpt-5-mini", "gpt-6-luna"])
+def test_openai_provider_sends_gms_request_and_parses_json(model):
     captured: dict[str, object] = {}
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -48,7 +49,7 @@ def test_openai_provider_sends_gms_request_and_parses_json():
         return httpx.Response(
             200,
             json={
-                "model": "gpt-5-mini",
+                "model": model,
                 "choices": [
                     {"message": {"content": '{"summary": "회의 결론", "sources": []}'}}
                 ],
@@ -57,7 +58,7 @@ def test_openai_provider_sends_gms_request_and_parses_json():
         )
 
     provider = OpenAIProvider(
-        model="gpt-5-mini",
+        model=model,
         api_key="test-gms-key",
         base_url="https://gms.ssafy.io/gmsapi/api.openai.com/v1",
         transport=httpx.MockTransport(handler),
@@ -77,7 +78,7 @@ def test_openai_provider_sends_gms_request_and_parses_json():
     assert captured["auth"] == "Bearer test-gms-key"
     body = captured["body"]
     assert isinstance(body, dict)
-    assert body["model"] == "gpt-5-mini"
+    assert body["model"] == model
     assert "temperature" not in body
     assert body["response_format"] == {"type": "json_object"}
     assert res.parsed == {"summary": "회의 결론", "sources": []}
