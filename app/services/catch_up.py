@@ -28,12 +28,25 @@ from app.schemas import (
 )
 from app.sse import SseEvent
 
-SINGLE_CALL_MAX_LINES = 180
-SINGLE_CALL_MAX_CHARS = 10_000
+DEFAULT_SINGLE_CALL_MAX_LINES = 180
+DEFAULT_SINGLE_CALL_MAX_CHARS = 10_000
+LARGE_CONTEXT_SINGLE_CALL_MAX_LINES = 280
+LARGE_CONTEXT_SINGLE_CALL_MAX_CHARS = 16_000
 CHUNK_TARGET_LINES = 100
 CHUNK_MAX_CHARS = 7_500
+CHUNK_OVERLAP_LINES = 8
 MAX_CHUNKS = 5
 MAX_MAP_CONCURRENCY = 4
+
+# SSAFY GMS 기준 컨텍스트 128K~1M 이상이 확인된 모델 접두사
+_LARGE_CONTEXT_MODEL_PREFIXES = (
+    "gpt-4o",
+    "gpt-4.1",
+    "gpt-5",
+    "gpt-6",
+    "gemini-",
+    "claude-",
+)
 
 _VALID_CATEGORIES: set[str] = {"DECISION", "CHANGE", "DISCUSSION", "OPEN"}
 
@@ -78,6 +91,8 @@ CATCH_UP_RESPONSE_SCHEMA: dict[str, Any] = {
 async def stream_catch_up(
     request: CatchUpRequest,
     provider: LLMProvider,
+    *,
+    model_name: str = "",
 ) -> AsyncIterator[SseEvent]:
     """요청 이벤트를 압축·요약·검증해 표준 SSE 이벤트 스트림으로 방출합니다."""
     if not request.events:
@@ -121,7 +136,8 @@ async def stream_catch_up(
         )
         return
 
-    if _should_use_hierarchical(compressed):
+    resolved_model = model_name.strip() or str(getattr(provider, "_model", "") or "").strip()
+    if _should_use_hierarchical(compressed, resolved_model):
         headline, items = await _summarize_hierarchical(request, compressed, by_seq, provider)
         strategy = "hierarchical"
     else:
@@ -150,11 +166,17 @@ async def stream_catch_up(
     yield SseEvent("done", done_payload)
 
 
-def _should_use_hierarchical(compressed: CompressedTimeline) -> bool:
-    return (
-        compressed.compressed_lines > SINGLE_CALL_MAX_LINES
-        or len(compressed.text) > SINGLE_CALL_MAX_CHARS
-    )
+def _single_call_limits(model_name: str) -> tuple[int, int]:
+    """모델 컨텍스트 여유에 따라 단일 호출 상한(줄 수, 글자 수)을 결정합니다."""
+    normalized = model_name.strip().lower()
+    if normalized.startswith(_LARGE_CONTEXT_MODEL_PREFIXES):
+        return LARGE_CONTEXT_SINGLE_CALL_MAX_LINES, LARGE_CONTEXT_SINGLE_CALL_MAX_CHARS
+    return DEFAULT_SINGLE_CALL_MAX_LINES, DEFAULT_SINGLE_CALL_MAX_CHARS
+
+
+def _should_use_hierarchical(compressed: CompressedTimeline, model_name: str = "") -> bool:
+    max_lines, max_chars = _single_call_limits(model_name)
+    return compressed.compressed_lines > max_lines or len(compressed.text) > max_chars
 
 
 async def _summarize_single(
@@ -309,7 +331,16 @@ def _split_entries_into_chunks(entries: Sequence[CompressedEntry]) -> list[list[
 
     if current:
         chunks.append(current)
-    return chunks
+
+    # 경계선 문맥 유지: 앞 청크 마지막 몇 줄을 다음 청크 시작에 겹쳐 질문과 동의가 갈라지지 않게 함
+    if len(chunks) <= 1 or CHUNK_OVERLAP_LINES <= 0:
+        return chunks
+
+    overlapped: list[list[CompressedEntry]] = [chunks[0]]
+    for idx in range(1, len(chunks)):
+        prev_tail = chunks[idx - 1][-CHUNK_OVERLAP_LINES:]
+        overlapped.append(prev_tail + chunks[idx])
+    return overlapped
 
 
 def _build_single_system_prompt(max_items: int) -> str:
