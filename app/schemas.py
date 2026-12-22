@@ -8,13 +8,14 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 # 현재 back(F-014)에서 발행하는 기본 이벤트 타입 참고용.
 # 추후 새 이벤트 타입이 추가되어도 깨지지 않도록 모델 검증은 str로 열어 둡니다.
 KNOWN_EVENT_TYPES = ("CHAT", "ELEMENT_CREATE", "ELEMENT_UPDATE", "ELEMENT_DELETE")
+CatchUpCategory = Literal["DECISION", "CHANGE", "DISCUSSION", "OPEN"]
 
 
 class MeetingEvent(BaseModel):
@@ -42,8 +43,47 @@ class SourceRef(BaseModel):
     messageId: int | None = None
 
 
+class CatchUpSourceRef(SourceRef):
+    """캐치업 카드 UI에서 바로 칩/시간을 표시할 수 있도록 보강된 근거 참조."""
+
+    kind: Literal["CHAT", "CANVAS"] = "CANVAS"
+    time: str | None = None
+    label: str | None = None
+
+
 class SummaryItem(BaseModel):
     """요약 또는 답변 항목 하나와 그 근거 목록 (SSE `event: item` 데이터 형식)."""
 
     summary: str = Field(..., min_length=1)
     sources: list[SourceRef] = Field(default_factory=list)
+
+
+class CatchUpItem(BaseModel):
+    """캐치업 요약 카드 하나 (SSE `event: item` 데이터 형식)."""
+
+    category: CatchUpCategory = "DISCUSSION"
+    summary: str = Field(..., min_length=1)
+    sources: list[CatchUpSourceRef] = Field(default_factory=list)
+
+
+class CanvasSnapshotElement(BaseModel):
+    """선택적 현재 캔버스 스냅샷 요소 (이전 이벤트에 없는 화살표 대상 라벨 해석용)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    elementId: int = Field(..., ge=1)
+    type: str = Field(default="ELEMENT")
+    data: dict[str, Any] = Field(default_factory=dict)
+
+
+class CatchUpRequest(BaseModel):
+    """Spring 백엔드 -> AI 서버 `POST /internal/ai/catch-up` 요청 본문."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    meetingId: int | None = Field(default=None, ge=1)
+    meetingTitle: str = ""
+    events: list[MeetingEvent] = Field(default_factory=list)
+    members: dict[int, str] = Field(default_factory=dict)
+    canvasSnapshot: list[CanvasSnapshotElement] = Field(default_factory=list)
+    maxItems: int = Field(default=6, ge=1, le=12)

@@ -1,0 +1,447 @@
+"""캐치업 요약(F-020) 도메인 서비스.
+
+1. `compress_events_for_catch_up`으로 시각적 노이즈를 제거하고 연속 편집을 의미 단위로 압축합니다.
+2. 새 이벤트가 없거나 순수 배치 노이즈만 있을 때는 LLM을 호출하지 않고 즉시 종료합니다.
+3. 압축된 타임라인이 짧으면 1회 호출, 길면 시간 구간별 병렬 요약(Map) 후 통합(Reduce)하는
+   2단 계층 요약으로 앞부분 누락 없이 핵심을 정리합니다.
+4. 모든 요약 항목의 근거 `seq`는 `validate_sources`로 검증해 환각 근거를 제거하고,
+   근거가 하나도 남지 않은 항목은 결과에서 제외합니다(NFR-06).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+from collections.abc import AsyncIterator, Mapping, Sequence
+from typing import Any
+
+from app.compression import CompressedEntry, CompressedTimeline, compress_events_for_catch_up
+from app.llm.base import LLMProvider, LLMRequest
+from app.schemas import (
+    CatchUpCategory,
+    CatchUpItem,
+    CatchUpRequest,
+    CatchUpSourceRef,
+    MeetingEvent,
+    SourceRef,
+)
+from app.sse import SseEvent
+from app.timeline import latest_seq, validate_sources
+
+SINGLE_CALL_MAX_LINES = 180
+SINGLE_CALL_MAX_CHARS = 10_000
+CHUNK_TARGET_LINES = 110
+MAX_CHUNKS = 5
+
+_VALID_CATEGORIES: set[str] = {"DECISION", "CHANGE", "DISCUSSION", "OPEN"}
+
+_ELEMENT_LABELS: dict[str, str] = {
+    "MEMO": "메모",
+    "NOTE": "메모",
+    "TEXT": "텍스트",
+    "RECT": "사각형",
+    "ELLIPSE": "원",
+    "DIAMOND": "마름모",
+    "ARROW": "화살표",
+    "STROKE": "펜",
+}
+
+CATCH_UP_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": ["DECISION", "CHANGE", "DISCUSSION", "OPEN"],
+                    },
+                    "summary": {"type": "string"},
+                    "sourceSeqs": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                    },
+                },
+                "required": ["category", "summary", "sourceSeqs"],
+            },
+        }
+    },
+    "required": ["items"],
+}
+
+
+async def stream_catch_up(
+    request: CatchUpRequest,
+    provider: LLMProvider,
+) -> AsyncIterator[SseEvent]:
+    """요청 이벤트를 압축·요약·검증해 표준 SSE 이벤트 스트림으로 방출합니다."""
+    if not request.events:
+        yield SseEvent(
+            "done",
+            {
+                "untilSeq": 0,
+                "totalEvents": 0,
+                "compressedLines": 0,
+                "droppedNoiseEvents": 0,
+                "mergedEvents": 0,
+                "strategy": "empty",
+                "empty": True,
+                "message": "새로운 내용이 없습니다.",
+            },
+        )
+        return
+
+    until_seq = latest_seq(request.events)
+    compressed = compress_events_for_catch_up(
+        request.events,
+        members=request.members,
+        canvas_snapshot=request.canvasSnapshot,
+    )
+
+    if compressed.compressed_lines == 0:
+        yield SseEvent(
+            "done",
+            {
+                "untilSeq": until_seq,
+                "totalEvents": compressed.total_events,
+                "compressedLines": 0,
+                "droppedNoiseEvents": compressed.dropped_noise_events,
+                "mergedEvents": compressed.merged_events,
+                "strategy": "noise_only",
+                "empty": True,
+                "message": "화면 배치 조정 외에 요약할 주요 논의나 내용 변경이 없습니다.",
+            },
+        )
+        return
+
+    if _should_use_hierarchical(compressed):
+        items = await _summarize_hierarchical(request, compressed, provider)
+        strategy = "hierarchical"
+    else:
+        items = await _summarize_single(request, compressed, provider)
+        strategy = "single"
+
+    for item in items:
+        yield SseEvent("item", item.model_dump())
+
+    done_payload: dict[str, Any] = {
+        "untilSeq": until_seq,
+        "totalEvents": compressed.total_events,
+        "compressedLines": compressed.compressed_lines,
+        "droppedNoiseEvents": compressed.dropped_noise_events,
+        "mergedEvents": compressed.merged_events,
+        "strategy": strategy,
+        "empty": len(items) == 0,
+    }
+    if not items:
+        done_payload["message"] = "근거가 확인된 주요 변경 사항이 없습니다."
+    yield SseEvent("done", done_payload)
+
+
+def _should_use_hierarchical(compressed: CompressedTimeline) -> bool:
+    return (
+        compressed.compressed_lines > SINGLE_CALL_MAX_LINES
+        or len(compressed.text) > SINGLE_CALL_MAX_CHARS
+    )
+
+
+async def _summarize_single(
+    request: CatchUpRequest,
+    compressed: CompressedTimeline,
+    provider: LLMProvider,
+) -> list[CatchUpItem]:
+    system_prompt = _build_single_system_prompt(request.maxItems)
+    user_prompt = _build_timeline_user_prompt(request.meetingTitle, compressed.text)
+    response = await provider.generate(
+        LLMRequest(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            response_schema=CATCH_UP_RESPONSE_SCHEMA,
+            temperature=0.2,
+        )
+    )
+    raw_items = _extract_raw_items(response.parsed, response.text)
+    return _verify_and_enrich_items(raw_items, request.events, request.maxItems)
+
+
+async def _summarize_hierarchical(
+    request: CatchUpRequest,
+    compressed: CompressedTimeline,
+    provider: LLMProvider,
+) -> list[CatchUpItem]:
+    chunks = _split_entries_into_chunks(compressed.entries)
+    per_chunk_max = max(3, min(5, request.maxItems))
+
+    # Map 단계: 시간 구간별 병렬 요약
+    chunk_tasks = [
+        _summarize_chunk(
+            meeting_title=request.meetingTitle,
+            chunk_index=idx + 1,
+            total_chunks=len(chunks),
+            chunk_entries=chunk,
+            max_items=per_chunk_max,
+            provider=provider,
+        )
+        for idx, chunk in enumerate(chunks)
+    ]
+    chunk_results = await asyncio.gather(*chunk_tasks)
+
+    verified_map_items: list[CatchUpItem] = []
+    for raw_chunk_items in chunk_results:
+        verified_map_items.extend(
+            _verify_and_enrich_items(raw_chunk_items, request.events, per_chunk_max)
+        )
+
+    if not verified_map_items:
+        return []
+
+    if len(verified_map_items) <= request.maxItems and len(chunks) == 1:
+        return verified_map_items[: request.maxItems]
+
+    # Reduce 단계: 구간 요약을 합쳐 중복 제거 및 최신 결론 우선 정리
+    reduce_lines = []
+    for idx, item in enumerate(verified_map_items, start=1):
+        seq_list = ", ".join(f"#{src.seq}" for src in item.sources)
+        reduce_lines.append(f"{idx}. [{item.category}] {item.summary} (근거: {seq_list})")
+
+    reduce_prompt = _build_reduce_system_prompt(request.maxItems)
+    title_header = f"회의 제목: {request.meetingTitle.strip()}\n" if request.meetingTitle.strip() else ""
+    reduce_user_prompt = (
+        f"{title_header}시간순 구간별 중간 요약 목록:\n"
+        + "\n".join(reduce_lines)
+    )
+    reduce_response = await provider.generate(
+        LLMRequest(
+            system_prompt=reduce_prompt,
+            user_prompt=reduce_user_prompt,
+            response_schema=CATCH_UP_RESPONSE_SCHEMA,
+            temperature=0.2,
+        )
+    )
+    reduced_raw = _extract_raw_items(reduce_response.parsed, reduce_response.text)
+    reduced_verified = _verify_and_enrich_items(reduced_raw, request.events, request.maxItems)
+
+    # Reduce가 비정상적으로 비면 검증된 Map 결과로 안전하게 폴백
+    if not reduced_verified:
+        return _dedupe_and_sort_items(verified_map_items, request.maxItems)
+    return reduced_verified
+
+
+async def _summarize_chunk(
+    *,
+    meeting_title: str,
+    chunk_index: int,
+    total_chunks: int,
+    chunk_entries: Sequence[CompressedEntry],
+    max_items: int,
+    provider: LLMProvider,
+) -> list[dict[str, Any]]:
+    chunk_text = "\n".join(entry.text for entry in chunk_entries)
+    system_prompt = _build_single_system_prompt(max_items)
+    header = f"[전체 {total_chunks}개 구간 중 {chunk_index}번째 구간]\n"
+    user_prompt = header + _build_timeline_user_prompt(meeting_title, chunk_text)
+    response = await provider.generate(
+        LLMRequest(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            response_schema=CATCH_UP_RESPONSE_SCHEMA,
+            temperature=0.2,
+        )
+    )
+    return _extract_raw_items(response.parsed, response.text)
+
+
+def _split_entries_into_chunks(entries: Sequence[CompressedEntry]) -> list[list[CompressedEntry]]:
+    total = len(entries)
+    if total == 0:
+        return []
+    chunk_count = min(MAX_CHUNKS, max(2, math.ceil(total / CHUNK_TARGET_LINES)))
+    chunk_size = math.ceil(total / chunk_count)
+    return [list(entries[i : i + chunk_size]) for i in range(0, total, chunk_size)]
+
+
+def _build_single_system_prompt(max_items: int) -> str:
+    return (
+        "당신은 협업 보드와 채팅 기록을 분석해 회의에 늦게 합류한 팀원에게 핵심만 브리핑하는 "
+        "MeetingPeek AI 캐치업 도우미입니다.\n\n"
+        "반드시 아래 규칙을 지키세요:\n"
+        "1. 시각적 노이즈(도형 이동, 순서 z 변경, 크기 조절, 단순 펜 낙서, 의미 없는 잡담)는 요약 항목으로 만들지 마세요.\n"
+        "2. 같은 주제에 대한 채팅 논의와 보드 변경(메모 추가/수정/삭제, 화살표 연결)은 하나로 묶어 의미 중심으로 요약하세요.\n"
+        "3. 중간 초안보다 최종 확정된 결론, 버려진 아이디어(삭제된 메모), 아직 결론이 나지 않은 미해결 쟁점을 우선 정리하세요.\n"
+        "4. category는 아래 4개 중 하나만 사용하세요:\n"
+        "   - DECISION: 팀원 동의나 보드 반영으로 확정된 결정\n"
+        "   - CHANGE: 보드 메모/구조의 의미 있는 수정, 추가, 연결 변경, 삭제\n"
+        "   - DISCUSSION: 주요 논의 내용이나 공유된 의견\n"
+        "   - OPEN: 아직 결론이 나지 않았거나 추후 확인이 필요한 미해결 쟁점\n"
+        "5. 단순 제안만 있고 동의나 확정 근거가 없으면 DECISION 대신 DISCUSSION 또는 OPEN으로 분류하세요.\n"
+        "6. 모든 항목의 sourceSeqs에는 입력 타임라인의 `[#숫자 ...]`에 실제로 존재하는 숫자 seq만 1~3개 인용하세요. "
+        "없는 번호를 지어내지 마세요.\n"
+        f"7. 각 summary는 자연스러운 한국어 해요체 1~2문장으로 간결하게 작성하고, 전체 항목은 최대 {max_items}개 이내로 정리하세요."
+    )
+
+
+def _build_reduce_system_prompt(max_items: int) -> str:
+    return (
+        "당신은 긴 회의의 구간별 중간 요약을 하나로 통합하는 MeetingPeek AI 캐치업 도우미입니다.\n\n"
+        "반드시 아래 규칙을 지키세요:\n"
+        "1. 여러 구간에 걸쳐 중복되는 주제는 하나로 합치세요.\n"
+        "2. 앞 구간에서 제안되거나 초안이었던 내용이 뒤 구간에서 수정·확정·폐기되었다면 최종 결과 중심으로 정리하세요.\n"
+        "3. category는 DECISION, CHANGE, DISCUSSION, OPEN 중 하나만 사용하세요.\n"
+        "4. sourceSeqs에는 반드시 입력된 중간 요약의 `(근거: #숫자 ...)`에 실제로 등장한 숫자만 1~3개 인용하세요.\n"
+        f"5. 중요도 순으로 중복 없이 최대 {max_items}개 이내의 간결한 한국어 해요체 문장으로 정리하세요."
+    )
+
+
+def _build_timeline_user_prompt(meeting_title: str, timeline_text: str) -> str:
+    header = f"회의 제목: {meeting_title.strip()}\n" if meeting_title.strip() else ""
+    return f"{header}회의 이벤트 타임라인:\n{timeline_text}"
+
+
+def _extract_raw_items(parsed: dict[str, Any] | None, raw_text: str) -> list[dict[str, Any]]:
+    data = parsed
+    if data is None and raw_text.strip():
+        try:
+            loaded = json.loads(raw_text)
+            if isinstance(loaded, dict):
+                data = loaded
+        except json.JSONDecodeError:
+            data = None
+
+    if not isinstance(data, dict):
+        return []
+
+    raw_items = data.get("items")
+    if isinstance(raw_items, list):
+        return [item for item in raw_items if isinstance(item, dict)]
+
+    # 단일 summary 형식 폴백
+    if isinstance(data.get("summary"), str):
+        return [data]
+
+    return []
+
+
+def _verify_and_enrich_items(
+    raw_items: Sequence[Mapping[str, Any]],
+    events: Sequence[MeetingEvent],
+    max_items: int,
+) -> list[CatchUpItem]:
+    by_seq = {event.seq: event for event in events}
+    verified_items: list[CatchUpItem] = []
+
+    for raw in raw_items:
+        summary = str(raw.get("summary", "")).strip()
+        if not summary:
+            continue
+
+        candidate_refs = _extract_source_refs(raw)
+        valid_refs = validate_sources(candidate_refs, events)
+        if not valid_refs:
+            # 근거가 하나도 검증되지 않은 항목은 환각 방지를 위해 제외(NFR-06)
+            continue
+
+        enriched = [_enrich_source(ref, by_seq[ref.seq]) for ref in valid_refs[:3]]
+        category = _normalize_category(raw.get("category"))
+        verified_items.append(
+            CatchUpItem(category=category, summary=summary, sources=enriched)
+        )
+
+    return _dedupe_and_sort_items(verified_items, max_items)
+
+
+def _dedupe_and_sort_items(items: Sequence[CatchUpItem], max_items: int) -> list[CatchUpItem]:
+    deduped: list[CatchUpItem] = []
+    seen_summaries: set[str] = set()
+    for item in items:
+        key = item.summary.strip()
+        if key in seen_summaries:
+            continue
+        seen_summaries.add(key)
+        deduped.append(item)
+
+    deduped.sort(key=lambda item: min(src.seq for src in item.sources))
+    return deduped[:max_items]
+
+
+def _extract_source_refs(raw: Mapping[str, Any]) -> list[SourceRef]:
+    refs: list[SourceRef] = []
+
+    raw_seqs = raw.get("sourceSeqs")
+    if isinstance(raw_seqs, list):
+        for value in raw_seqs:
+            seq = _coerce_seq(value)
+            if seq is not None:
+                refs.append(SourceRef(seq=seq))
+
+    raw_sources = raw.get("sources")
+    if isinstance(raw_sources, list):
+        for item in raw_sources:
+            if isinstance(item, Mapping):
+                seq = _coerce_seq(item.get("seq"))
+                if seq is not None:
+                    refs.append(SourceRef(seq=seq))
+            else:
+                seq = _coerce_seq(item)
+                if seq is not None:
+                    refs.append(SourceRef(seq=seq))
+
+    return refs
+
+
+def _coerce_seq(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 1:
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip().lstrip("#")
+        if cleaned.isdigit():
+            parsed = int(cleaned)
+            return parsed if parsed >= 1 else None
+    return None
+
+
+def _normalize_category(raw: Any) -> CatchUpCategory:
+    if isinstance(raw, str):
+        upper = raw.strip().upper()
+        if upper in _VALID_CATEGORIES:
+            return upper  # type: ignore[return-value]
+    return "DISCUSSION"
+
+
+def _enrich_source(ref: SourceRef, event: MeetingEvent) -> CatchUpSourceRef:
+    kind = "CHAT" if event.type == "CHAT" else "CANVAS"
+    time_str = event.at.strftime("%H:%M") if event.at is not None else None
+    label = _source_label(event)
+    return CatchUpSourceRef(
+        seq=ref.seq,
+        messageId=ref.messageId,
+        kind=kind,
+        time=time_str,
+        label=label,
+    )
+
+
+def _source_label(event: MeetingEvent) -> str:
+    if event.type == "CHAT":
+        return "대화"
+    payload = event.payload
+    if event.type == "ELEMENT_CREATE":
+        el_type = str(payload.get("type", "")).upper()
+        if el_type == "ARROW":
+            return "화살표 연결"
+        return f"{_ELEMENT_LABELS.get(el_type, '보드')} 추가"
+    if event.type == "ELEMENT_UPDATE":
+        before = payload.get("before") if isinstance(payload.get("before"), dict) else {}
+        el_type = str(before.get("type", "")).upper()
+        if el_type == "ARROW":
+            return "화살표 변경"
+        return f"{_ELEMENT_LABELS.get(el_type, '보드')} 수정"
+    if event.type == "ELEMENT_DELETE":
+        before = payload.get("before") if isinstance(payload.get("before"), dict) else {}
+        el_type = str(before.get("type", "")).upper()
+        return f"{_ELEMENT_LABELS.get(el_type, '보드')} 삭제"
+    return "보드 변경"
