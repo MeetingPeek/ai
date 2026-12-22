@@ -130,3 +130,151 @@ def test_format_events_preserves_future_jsonb_fields_and_unknown_event_types():
     assert 'tags=["가입", "모바일"]' in lines[0]
     assert "hugeList=항목 20개" in lines[0]
     assert 'ELEMENT_RESTORE(el=31): reason="실수로 삭제함" / restoredVersion=2' in lines[1]
+
+
+def test_format_events_handles_diamond_label_and_z_order():
+    events = [
+        MeetingEvent(
+            seq=1,
+            type="ELEMENT_CREATE",
+            who=5,
+            el=50,
+            payload={
+                "type": "DIAMOND",
+                "version": 0,
+                "data": {"x": 100, "y": 200, "z": 0, "fill": "blue"},
+            },
+            at=datetime(2026, 12, 20, 9, 10, tzinfo=timezone.utc),
+        ),
+        MeetingEvent(
+            seq=2,
+            type="ELEMENT_UPDATE",
+            who=8,
+            el=50,
+            payload={
+                "data": {"z": 3},
+                "version": 1,
+                "before": {"type": "DIAMOND", "version": 0, "data": {"x": 100, "y": 200, "z": 0}},
+            },
+            at=datetime(2026, 12, 20, 9, 11, tzinfo=timezone.utc),
+        ),
+        MeetingEvent(
+            seq=3,
+            type="ELEMENT_DELETE",
+            who=5,
+            el=50,
+            payload={
+                "before": {"type": "DIAMOND", "version": 1, "data": {"x": 100, "y": 200, "z": 3}},
+            },
+            at=datetime(2026, 12, 20, 9, 12, tzinfo=timezone.utc),
+        ),
+    ]
+
+    text = format_events_for_llm(events, members={5: "성민", 8: "현준"})
+    lines = text.splitlines()
+
+    assert lines[0] == "[#1 09:10 성민] 마름모 생성(el=50): x=100, y=200 / 배경=blue / z=0"
+    assert lines[1] == "[#2 09:11 현준] 마름모 수정(el=50): z=3"
+    assert lines[2] == "[#3 09:12 성민] 마름모 삭제(el=50)"
+
+
+def test_format_events_summarizes_arrow_links_without_relative_coords():
+    events = [
+        MeetingEvent(
+            seq=1,
+            type="ELEMENT_CREATE",
+            who=5,
+            el=60,
+            payload={
+                "type": "ARROW",
+                "version": 0,
+                "data": {
+                    "x": 10,
+                    "y": 20,
+                    "z": 1,
+                    "points": [[0, 0], [80, 40]],
+                    "startLink": {"elementId": 1, "x": 1, "y": 0.5},
+                    "endLink": {"elementId": 2, "x": 0, "y": 0.5},
+                },
+            },
+        ),
+        MeetingEvent(
+            seq=2,
+            type="ELEMENT_CREATE",
+            who=5,
+            el=61,
+            payload={
+                "type": "ARROW",
+                "version": 0,
+                "data": {
+                    "x": 30,
+                    "y": 40,
+                    "points": [[0, 0], [50, 0]],
+                    "startLink": {"elementId": 1, "x": 1, "y": 0.5},
+                    "endLink": None,
+                },
+            },
+        ),
+    ]
+
+    text = format_events_for_llm(events, members={5: "성민"})
+    lines = text.splitlines()
+
+    assert lines[0] == "[#1 성민] 화살표 생성(el=60): x=10, y=20 / 좌표 2개 / 시작 연결=el 1 / 끝 연결=el 2 / z=1"
+    assert "0.5" not in lines[0]
+    assert "elementId" not in lines[0]
+
+    assert lines[1] == "[#2 성민] 화살표 생성(el=61): x=30, y=40 / 좌표 2개 / 시작 연결=el 1"
+    assert "연결 해제" not in lines[1]
+
+
+def test_format_events_marks_null_links_as_disconnected_on_element_update():
+    events = [
+        MeetingEvent(
+            seq=1,
+            type="ELEMENT_UPDATE",
+            who=5,
+            el=60,
+            payload={
+                "data": {"startLink": None},
+                "version": 1,
+                "before": {
+                    "type": "ARROW",
+                    "version": 0,
+                    "data": {
+                        "startLink": {"elementId": 1, "x": 1, "y": 0.5},
+                        "endLink": {"elementId": 2, "x": 0, "y": 0.5},
+                    },
+                },
+            },
+        ),
+        MeetingEvent(
+            seq=2,
+            type="ELEMENT_UPDATE",
+            who=8,
+            el=60,
+            payload={
+                "data": {
+                    "startLink": {"elementId": 3, "x": 0.5, "y": 1},
+                    "endLink": None,
+                    "points": [[0, 0], [100, 60]],
+                },
+                "version": 2,
+                "before": {
+                    "type": "ARROW",
+                    "version": 1,
+                    "data": {
+                        "startLink": None,
+                        "endLink": {"elementId": 2, "x": 0, "y": 0.5},
+                    },
+                },
+            },
+        ),
+    ]
+
+    text = format_events_for_llm(events, members={5: "성민", 8: "현준"})
+    lines = text.splitlines()
+
+    assert lines[0] == "[#1 성민] 화살표 수정(el=60): 시작 연결=연결 해제"
+    assert lines[1] == "[#2 현준] 화살표 수정(el=60): 좌표 2개 / 시작 연결=el 3 / 끝 연결=연결 해제"
+    assert "0.5" not in lines[1]

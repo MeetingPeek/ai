@@ -20,9 +20,15 @@ _ELEMENT_LABELS = {
     "TEXT": "텍스트",
     "RECT": "사각형",
     "ELLIPSE": "원",
+    "DIAMOND": "마름모",
     "ARROW": "화살표",
     "STROKE": "펜",
 }
+
+_LINK_LABELS = (
+    ("startLink", "시작 연결"),
+    ("endLink", "끝 연결"),
+)
 
 # 좌표 배열처럼 길이가 길어 토큰을 많이 차지하는 JSONB 키는 개수만 요약합니다.
 _COMPRESSED_LIST_KEYS = {"points"}
@@ -111,7 +117,7 @@ def _describe_event(event: MeetingEvent) -> str:
     if event.type == "ELEMENT_UPDATE":
         before = payload.get("before") if isinstance(payload.get("before"), dict) else {}
         label = _element_label(before.get("type"))
-        changes = _format_data(payload.get("data"))
+        changes = _format_data(payload.get("data"), include_null_links=True)
         return f"{label} 수정{el_tag}: {changes}" if changes else f"{label} 수정{el_tag}"
 
     if event.type == "ELEMENT_DELETE":
@@ -137,10 +143,10 @@ def _extract_text(data: Any) -> str:
     return ""
 
 
-def _format_data(data: Any) -> str:
+def _format_data(data: Any, *, include_null_links: bool = False) -> str:
     """JSONB data 딕셔너리를 LLM 입력용 요약 문자열로 변환합니다.
 
-    알려진 핵심 속성(`text`, `x`/`y`, `fill`)은 읽기 쉽게 앞에 배치하고,
+    알려진 핵심 속성(`text`, `x`/`y`, `fill`, `startLink`/`endLink`)은 읽기 쉽게 정리하고,
     `points` 같은 대용량 좌표 배열은 개수로 압축합니다.
     앞으로 JSONB에 어떤 신규 필드가 추가되더라도 누락 없이 자동으로 포함합니다.
     """
@@ -176,6 +182,20 @@ def _format_data(data: Any) -> str:
             parts.append(f"{label} {len(data[key])}개")
             handled.add(key)
 
+    for key, label in _LINK_LABELS:
+        if key not in data:
+            continue
+        link = data[key]
+        if link is None:
+            if include_null_links:
+                parts.append(f"{label}=연결 해제")
+            handled.add(key)
+        elif isinstance(link, dict):
+            formatted_link = _format_link(link)
+            if formatted_link:
+                parts.append(f"{label}={formatted_link}")
+                handled.add(key)
+
     # 알려지지 않은 신규 JSONB 필드도 모두 자동으로 포함 (None은 생략)
     for key, value in data.items():
         if key in handled or value is None:
@@ -185,6 +205,15 @@ def _format_data(data: Any) -> str:
             parts.append(f"{key}={formatted}")
 
     return " / ".join(parts)
+
+
+def _format_link(link: Mapping[str, Any]) -> str:
+    element_id = link.get("elementId")
+    if isinstance(element_id, int) and not isinstance(element_id, bool):
+        return f"el {element_id}"
+    if isinstance(element_id, str) and element_id.strip():
+        return f"el {element_id.strip()}"
+    return ""
 
 
 def _format_value(value: Any) -> str:
