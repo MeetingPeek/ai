@@ -40,6 +40,8 @@ _VISUAL_NOISE_KEYS = {
     "y",
     "width",
     "height",
+    "columnWidths",
+    "rowHeights",
     "z",
     "fontSize",
     "textAlign",

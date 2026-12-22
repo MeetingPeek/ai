@@ -402,8 +402,11 @@ def test_table_cells_are_retained_as_board_content():
         MeetingEvent(seq=1, type="ELEMENT_CREATE", who=1, el=7, payload=before),
         MeetingEvent(seq=2, type="ELEMENT_UPDATE", who=1, el=7,
                      payload={"before": before, "data": {"cells": [["안건", "담당"], ["배포", "성민"]]}}),
+        MeetingEvent(seq=3, type="ELEMENT_UPDATE", who=1, el=7,
+                     payload={"before": before, "data": {"columnWidths": [120, 240], "rowHeights": [44, 60]}}),
     ]
     timeline = compress_events_for_catch_up(events)
     assert "안건 | 담당" in timeline.text
     assert "배포 | 성민" in timeline.text
     assert "표" in timeline.text
+    assert not any(line.startswith("[#3 ") for line in timeline.lines)
