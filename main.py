@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from app.errors import register_error_handlers
 from app.proofreading import router as proofreading_router
 from app.routers.catch_up import router as catch_up_router
+from app.routers.meeting_ask import router as meeting_ask_router
 from app.routers.meeting_summary import router as meeting_summary_router
 from app.routers.workspace_peek import router as workspace_peek_router
 
@@ -17,6 +18,7 @@ def create_app() -> FastAPI:
     register_error_handlers(application)
     application.include_router(proofreading_router)
     application.include_router(catch_up_router)
+    application.include_router(meeting_ask_router)
     application.include_router(meeting_summary_router)
     application.include_router(workspace_peek_router)
 
