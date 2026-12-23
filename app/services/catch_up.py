@@ -28,12 +28,25 @@ from app.schemas import (
 )
 from app.sse import SseEvent
 
-SINGLE_CALL_MAX_LINES = 180
-SINGLE_CALL_MAX_CHARS = 10_000
+DEFAULT_SINGLE_CALL_MAX_LINES = 180
+DEFAULT_SINGLE_CALL_MAX_CHARS = 10_000
+LARGE_CONTEXT_SINGLE_CALL_MAX_LINES = 280
+LARGE_CONTEXT_SINGLE_CALL_MAX_CHARS = 16_000
 CHUNK_TARGET_LINES = 100
 CHUNK_MAX_CHARS = 7_500
+CHUNK_OVERLAP_LINES = 8
 MAX_CHUNKS = 5
 MAX_MAP_CONCURRENCY = 4
+
+# SSAFY GMS 기준 컨텍스트 128K~1M 이상이 확인된 모델 접두사
+_LARGE_CONTEXT_MODEL_PREFIXES = (
+    "gpt-4o",
+    "gpt-4.1",
+    "gpt-5",
+    "gpt-6",
+    "gemini-",
+    "claude-",
+)
 
 _VALID_CATEGORIES: set[str] = {"DECISION", "CHANGE", "DISCUSSION", "OPEN"}
 
@@ -78,6 +91,8 @@ CATCH_UP_RESPONSE_SCHEMA: dict[str, Any] = {
 async def stream_catch_up(
     request: CatchUpRequest,
     provider: LLMProvider,
+    *,
+    model_name: str = "",
 ) -> AsyncIterator[SseEvent]:
     """요청 이벤트를 압축·요약·검증해 표준 SSE 이벤트 스트림으로 방출합니다."""
     if not request.events:
@@ -121,7 +136,8 @@ async def stream_catch_up(
         )
         return
 
-    if _should_use_hierarchical(compressed):
+    resolved_model = model_name.strip() or str(getattr(provider, "_model", "") or "").strip()
+    if _should_use_hierarchical(compressed, resolved_model):
         headline, items = await _summarize_hierarchical(request, compressed, by_seq, provider)
         strategy = "hierarchical"
     else:
@@ -150,11 +166,17 @@ async def stream_catch_up(
     yield SseEvent("done", done_payload)
 
 
-def _should_use_hierarchical(compressed: CompressedTimeline) -> bool:
-    return (
-        compressed.compressed_lines > SINGLE_CALL_MAX_LINES
-        or len(compressed.text) > SINGLE_CALL_MAX_CHARS
-    )
+def _single_call_limits(model_name: str) -> tuple[int, int]:
+    """모델 컨텍스트 여유에 따라 단일 호출 상한(줄 수, 글자 수)을 결정합니다."""
+    normalized = model_name.strip().lower()
+    if normalized.startswith(_LARGE_CONTEXT_MODEL_PREFIXES):
+        return LARGE_CONTEXT_SINGLE_CALL_MAX_LINES, LARGE_CONTEXT_SINGLE_CALL_MAX_CHARS
+    return DEFAULT_SINGLE_CALL_MAX_LINES, DEFAULT_SINGLE_CALL_MAX_CHARS
+
+
+def _should_use_hierarchical(compressed: CompressedTimeline, model_name: str = "") -> bool:
+    max_lines, max_chars = _single_call_limits(model_name)
+    return compressed.compressed_lines > max_lines or len(compressed.text) > max_chars
 
 
 async def _summarize_single(
@@ -309,7 +331,16 @@ def _split_entries_into_chunks(entries: Sequence[CompressedEntry]) -> list[list[
 
     if current:
         chunks.append(current)
-    return chunks
+
+    # 경계선 문맥 유지: 앞 청크 마지막 몇 줄을 다음 청크 시작에 겹쳐 질문과 동의가 갈라지지 않게 함
+    if len(chunks) <= 1 or CHUNK_OVERLAP_LINES <= 0:
+        return chunks
+
+    overlapped: list[list[CompressedEntry]] = [chunks[0]]
+    for idx in range(1, len(chunks)):
+        prev_tail = chunks[idx - 1][-CHUNK_OVERLAP_LINES:]
+        overlapped.append(prev_tail + chunks[idx])
+    return overlapped
 
 
 def _build_single_system_prompt(max_items: int) -> str:
@@ -318,18 +349,18 @@ def _build_single_system_prompt(max_items: int) -> str:
         "MeetingPeek AI 캐치업 도우미입니다.\n\n"
         "반드시 아래 규칙을 지키세요:\n"
         "1. 시각적 노이즈(도형 이동, 순서 z 변경, 크기 조절, 단순 펜 낙서, 의미 없는 잡담)는 요약 항목으로 만들지 마세요.\n"
-        "2. 같은 주제에 대한 채팅 논의와 보드 변경(메모 추가/수정/삭제, 화살표 연결)은 하나로 묶어 의미 중심으로 요약하세요.\n"
-        "3. 중간 초안보다 최종 확정된 결론, 버려진 아이디어(삭제된 메모), 아직 결론이 나지 않은 미해결 쟁점을 우선 정리하세요.\n"
+        "2. 같은 주제에 대한 채팅 논의와 보드 변경은 중복 없이 핵심만 정리하되, 핵심 메모가 삭제되거나 기존 보드 내용·화살표 흐름이 크게 바뀐 사실은 별도의 CHANGE 항목으로 짚으세요.\n"
+        "3. 입력에 확정된 결정(DECISION), 폐기·삭제된 메모나 바뀐 보드 흐름(CHANGE), 아직 결론이 나지 않은 미해결 쟁점(OPEN)이 있다면 빠뜨리지 말고 균형 있게 정리하세요.\n"
         "4. category는 아래 4개 중 하나만 사용하세요:\n"
         "   - DECISION: 팀원 동의나 보드 반영으로 확정된 결정\n"
-        "   - CHANGE: 보드 메모/구조의 의미 있는 수정, 추가, 연결 변경, 삭제\n"
+        "   - CHANGE: 메모 삭제(폐기된 아이디어), 기존 메모의 방향 수정, 주요 화살표 연결 변경 등 보드의 유의미한 변화 (해당 보드 변화가 없으면 생략)\n"
         "   - DISCUSSION: 주요 논의 내용이나 공유된 의견\n"
         "   - OPEN: 아직 결론이 나지 않았거나 추후 확인이 필요한 미해결 쟁점\n"
         "5. 단순 제안만 있고 동의나 확정 근거가 없으면 DECISION 대신 DISCUSSION 또는 OPEN으로 분류하세요.\n"
         "6. 모든 항목의 sourceSeqs에는 입력 타임라인의 `[#숫자 ...]`에 실제로 존재하는 숫자 seq만 1~3개 인용하세요. "
         "없는 번호를 지어내지 마세요.\n"
-        f"7. 각 summary는 자연스러운 한국어 해요체 1~2문장으로 간결하게 작성하고, 전체 항목은 최대 {max_items}개 이내로 정리하세요.\n"
-        "8. headline에는 이번 변경 전체의 핵심 흐름이나 결론을 한국어 해요체 한 문장(45자 내외)으로 적으세요."
+        f"7. 각 summary는 반드시 '~했어요', '~하기로 했어요', '~남겼어요' 같은 자연스러운 한국어 해요체 1~2문장으로 작성하고, '~했어' 같은 반말이나 '~함' 같은 개조식은 쓰지 마세요. 전체 항목은 최대 {max_items}개 이내로 정리하세요.\n"
+        "8. headline에는 이번 변경 전체의 핵심 흐름이나 결론을 반드시 해요체('~했어요') 한 문장(45자 내외)으로 적으세요."
     )
 
 
@@ -339,10 +370,11 @@ def _build_reduce_system_prompt(max_items: int) -> str:
         "반드시 아래 규칙을 지키세요:\n"
         "1. 여러 구간에 걸쳐 중복되는 주제는 하나로 합치세요.\n"
         "2. 앞 구간에서 제안되거나 초안이었던 내용이 뒤 구간에서 수정·확정·폐기되었다면 최종 결과 중심으로 정리하세요.\n"
-        "3. category는 DECISION, CHANGE, DISCUSSION, OPEN 중 하나만 사용하세요.\n"
+        "3. category는 DECISION, CHANGE, DISCUSSION, OPEN 중 하나만 사용하세요. "
+        "삭제된 핵심 메모나 주요 보드 구조 변경처럼 뚜렷한 보드 변화가 있으면 CHANGE를 유지하세요.\n"
         "4. sourceSeqs에는 반드시 입력된 중간 요약의 `(근거: #숫자 ...)`에 실제로 등장한 숫자만 1~3개 인용하세요.\n"
-        f"5. 중요도 순으로 중복 없이 최대 {max_items}개 이내의 간결한 한국어 해요체 문장으로 정리하세요.\n"
-        "6. headline에는 전체 핵심 결론을 한국어 해요체 한 문장(45자 내외)으로 적으세요."
+        f"5. 중요도 순으로 중복 없이 최대 {max_items}개 이내로 정리하고, 반드시 '~했어요' 형태의 한국어 해요체만 사용하세요(반말과 개조식 금지).\n"
+        "6. headline에는 전체 핵심 결론을 반드시 해요체('~했어요') 한 문장(45자 내외)으로 적으세요."
     )
 
 

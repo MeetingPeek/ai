@@ -410,3 +410,48 @@ def test_catch_up_handles_massive_unbounded_events_within_chunk_budget(monkeypat
     assert done["untilSeq"] == 2500
     assert done["droppedNoiseEvents"] >= 1200
     assert done["budgetCompactedEvents"] > 0
+
+
+def test_chunk_overlap_preserves_boundary_context_and_large_context_model_uses_single_call(monkeypatch):
+    from app.compression import CompressedEntry
+    from app.services.catch_up import CHUNK_OVERLAP_LINES, _split_entries_into_chunks
+
+    sample_entries = [
+        CompressedEntry(seq=i, end_seq=i, kind="CHAT", who=1, at=None, text=f"[#{i} 성민] 안건 {i} 내용")
+        for i in range(1, 221)
+    ]
+    chunks = _split_entries_into_chunks(sample_entries)
+    assert len(chunks) >= 2
+    assert chunks[0][-CHUNK_OVERLAP_LINES:] == chunks[1][:CHUNK_OVERLAP_LINES]
+
+    # 128K+ 모델(gpt-4.1-mini)은 220줄을 1회 호출(single)로 처리
+    monkeypatch.delenv("INTERNAL_API_TOKEN", raising=False)
+    monkeypatch.setenv("AI_MODEL", "gpt-4.1-mini")
+    get_settings.cache_clear()
+    app = create_app()
+
+    events = [
+        {
+            "seq": i,
+            "type": "CHAT",
+            "who": 1 if i % 2 else 2,
+            "el": None,
+            "payload": {"messageId": i, "content": f"안건 {i} 논의"},
+        }
+        for i in range(1, 221)
+    ]
+    fake = FakeProvider(
+        lambda req, _: LLMResponse(
+            text='{"headline":"전체 요약","items":[{"category":"DISCUSSION","summary":"안건 정리","sourceSeqs":[1,220]}]}',
+            parsed={"headline": "전체 요약", "items": [{"category": "DISCUSSION", "summary": "안건 정리", "sourceSeqs": [1, 220]}]},
+            model="gpt-4.1-mini",
+        )
+    )
+    app.dependency_overrides[get_llm_provider] = lambda: fake
+
+    res = _post_catch_up(app, {"meetingId": 10, "events": events, "members": {"1": "성민", "2": "현준"}})
+    assert res.status_code == 200
+    frames = _parse_sse(res.text)
+    assert len(fake.calls) == 1
+    assert frames[-1][1]["strategy"] == "single"
+    get_settings.cache_clear()

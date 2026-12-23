@@ -31,6 +31,6 @@ async def catch_up(
 ) -> StreamingResponse:
     """Spring 백엔드에서 전달받은 회의 이벤트 목록을 캐치업 요약 SSE로 스트리밍합니다."""
     return sse_stream_response(
-        stream_catch_up(request, provider),
+        stream_catch_up(request, provider, model_name=settings.ai_model),
         timeout_seconds=settings.ai_timeout_seconds,
     )
