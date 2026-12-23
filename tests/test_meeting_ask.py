@@ -330,3 +330,77 @@ def test_long_meeting_preserves_early_keyword_match_and_element_context():
     why_seqs = {row["seq"] for row in why_evidence}
     assert 1 in why_seqs
     assert 2 in why_seqs
+
+
+def test_deleted_ideas_query_verifies_deleted_items_and_blocks_non_delete_hallucination(monkeypatch):
+    class Provider:
+        name = "test"
+
+        async def generate(self, request):
+            return LLMResponse(
+                text="",
+                parsed={
+                    "found": True,
+                    "answer": "일정 때문에 카카오 로그인 메모를 지웠어요.",
+                    "sourceSeqs": [1, 2],
+                    "deletedItems": [
+                        {"seq": 2, "reason": "일정이 빠듯해서 이번 발표에서는 빼기로 했어요."},
+                        {"seq": 1, "reason": "채팅 순번은 삭제 이벤트가 아니므로 걸러져야 한다"},
+                        {"seq": 3, "reason": "펜 획 삭제는 복구 대상이 아니므로 걸러져야 한다"},
+                        {"seq": 999, "reason": "없는 순번"},
+                    ],
+                },
+            )
+
+    client = _make_client(monkeypatch, provider=Provider())
+    res = client.post(
+        "/internal/ai/ask",
+        json={
+            "question": "로그인 관련해서 버린 거 찾아줘",
+            "members": {"1": "박지호", "2": "이서윤"},
+            "events": [
+                {"seq": 1, "type": "CHAT", "who": 1, "payload": {"messageId": 10, "content": "일정이 빠듯해서 카카오 로그인은 이번에 빼죠."}},
+                {"seq": 2, "type": "ELEMENT_DELETE", "who": 2, "el": 44, "payload": {"before": {"type": "MEMO", "data": {"text": "카카오 로그인"}}}},
+                {"seq": 3, "type": "ELEMENT_DELETE", "who": 2, "el": 45, "payload": {"before": {"type": "STROKE", "data": {"points": [[0, 0], [10, 10]]}}}},
+            ],
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "ANSWERED"
+    assert body["deletedItems"] == [
+        {"seq": 2, "elementId": 44, "reason": "일정이 빠듯해서 이번 발표에서는 빼기로 했어요."}
+    ]
+
+
+def test_deleted_ideas_strips_reason_when_meeting_has_no_chat(monkeypatch):
+    class Provider:
+        name = "test"
+
+        async def generate(self, request):
+            return LLMResponse(
+                text="",
+                parsed={
+                    "found": True,
+                    "answer": "카카오 로그인 메모가 삭제됐어요.",
+                    "sourceSeqs": [1],
+                    "deletedItems": [{"seq": 1, "reason": "추측으로 만든 이유"}],
+                },
+            )
+
+    client = _make_client(monkeypatch, provider=Provider())
+    res = client.post(
+        "/internal/ai/ask",
+        json={
+            "question": "카카오 관련 지운 메모 찾아줘",
+            "members": {"2": "이서윤"},
+            "events": [
+                {"seq": 1, "type": "ELEMENT_DELETE", "who": 2, "el": 44, "payload": {"before": {"type": "MEMO", "data": {"text": "카카오 로그인"}}}},
+            ],
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "ANSWERED"
+    assert body["deletedItems"] == [{"seq": 1, "elementId": 44, "reason": ""}]
+
