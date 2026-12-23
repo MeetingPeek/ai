@@ -5,11 +5,41 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --locked
       - run: uv run --locked python -m pytest -q
+      - name: Package production artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'MeetingPeek/ai'
+        shell: bash
+        run: |
+          git archive --format=tar.gz --output="$RUNNER_TEMP/meetingpeek.tar.gz" HEAD app main.py pyproject.toml uv.lock
+      - name: Deploy to Lightsail
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'MeetingPeek/ai'
+        shell: bash
+        env:
+          LIGHTSAIL_DEPLOY_KEY: ${{ secrets.LIGHTSAIL_DEPLOY_KEY }}
+          LIGHTSAIL_KNOWN_HOSTS: ${{ secrets.LIGHTSAIL_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/meetingpeek-key"
+          hosts="$RUNNER_TEMP/meetingpeek-known-hosts"
+          trap 'rm -f -- "$key" "$hosts"' EXIT
+          test -n "$LIGHTSAIL_DEPLOY_KEY"
+          test -n "$LIGHTSAIL_KNOWN_HOSTS"
+          printf '%s\n' "$LIGHTSAIL_DEPLOY_KEY" > "$key"
+          printf '%s\n' "$LIGHTSAIL_KNOWN_HOSTS" > "$hosts"
+          ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=20 \
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$hosts" \
+            -i "$key" ubuntu@43.201.188.87 "$GITHUB_RUN_NUMBER" < "$RUNNER_TEMP/meetingpeek.tar.gz"
