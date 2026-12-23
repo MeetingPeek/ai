@@ -160,16 +160,17 @@ def test_workspace_peek_formats_human_readable_kst_labels_without_raw_attrs(monk
 
     assert response.status_code == 200
     assert "마크다운" in captured["system_prompt"]
+    assert "meetingId" in captured["system_prompt"]
     assert "2026-12-21 12:04" in captured["user_prompt"]
     assert "12:13" in captured["user_prompt"]
     assert "03:04" not in captured["user_prompt"]
 
     labels = [source["label"] for source in response.json()["cards"][0]["sources"]]
     assert labels == [
-        "12:13 성민둘 · 화살표 추가",
-        '12:13 성민둘 · 메모 추가 "와우"',
-        '12:34 성민둘 · "와우 이건 뭐임"',
-        '12:35 성민둘 · 메모 삭제 "와우"',
+        "12월 21일 12:13 성민둘 · 화살표 추가",
+        '12월 21일 12:13 성민둘 · 메모 추가 "와우"',
+        '12월 21일 12:34 성민둘 · "와우 이건 뭐임"',
+        '12월 21일 12:35 성민둘 · 메모 삭제 "와우"',
     ]
     joined = "\n".join(labels)
     for forbidden in ("x=", "y=", "width=", "height=", "fontSize=", "textAlign=", "textColor=", "el=", "msg=", "[#"):
