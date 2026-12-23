@@ -7,6 +7,7 @@ from fastapi import FastAPI
 
 from app.errors import register_error_handlers
 from app.proofreading import router as proofreading_router
+from app.routers.board_plan import router as board_plan_router
 from app.routers.catch_up import router as catch_up_router
 from app.routers.meeting_ask import router as meeting_ask_router
 from app.routers.meeting_summary import router as meeting_summary_router
@@ -17,6 +18,7 @@ def create_app() -> FastAPI:
     application = FastAPI(title="MeetingPeek AI")
     register_error_handlers(application)
     application.include_router(proofreading_router)
+    application.include_router(board_plan_router)
     application.include_router(catch_up_router)
     application.include_router(meeting_ask_router)
     application.include_router(meeting_summary_router)
