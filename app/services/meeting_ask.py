@@ -95,6 +95,7 @@ _STOPWORDS = {
     "이렇게",
 }
 _SIGNAL_RE = re.compile(r"(확정|결정|하기로|정했|정하|삭제|지우|취소|버리|제외|변경|수정|보류|미정|이슈|담당|마감|이유|때문)")
+_LOST_QUERY_RE = re.compile(r"(버린|버렸|지운|지웠|지워진|삭제|없앤|폐기|빠진|빠졌)")
 
 _ASK_SYSTEM_PROMPT = """당신은 MeetingPeek 회의 도우미 피크입니다.
 제공된 회의 제목, 참여자, 회의 기록(채팅과 보드 변경)만 근거로 사용자의 질문에 답하세요.
@@ -105,7 +106,10 @@ _ASK_SYSTEM_PROMPT = """당신은 MeetingPeek 회의 도우미 피크입니다.
 2. sourceSeqs에는 답변을 직접 뒷받침하는 입력 evidence의 seq 숫자만 1~5개 넣으세요. 입력에 없는 번호를 지어내지 마세요.
 3. 보드에서 삭제된 메모나 수정된 내용, 표의 셀 값도 기록의 일부로 참고하세요.
 4. 단순 제안만 있고 확정되지 않았거나 논의가 보류된 사안이면 확정된 것처럼 말하지 말고 "아직 정해지지 않았어요"처럼 사실대로 답하세요.
-5. 질문과 관련된 내용이 기록에 전혀 없으면 추측하거나 지어내지 말고 반드시 found를 false, answer를 빈 문자열(""), sourceSeqs를 빈 배열([])로 반환하세요.
+5. 질문과 관련된 내용이 기록에 전혀 없으면 추측하거나 지어내지 말고 반드시 found를 false, answer를 빈 문자열(""), sourceSeqs와 deletedItems를 빈 배열([])로 반환하세요.
+6. 질문이 보드에서 삭제·버려짐·제외된 아이디어를 찾거나 묻는 내용이라면, 관련된 삭제 이벤트(evidence에 deleted=true인 항목)를 빠짐없이 deletedItems에 넣으세요.
+   - 각 항목의 reason에는 주변 채팅에 드러난 삭제·제외 이유를 해요체 1문장으로 짧게 요약해 적으세요(예: "일정이 빠듯해서 이번 발표에서는 빼기로 했어요."). 이유를 말한 대화가 전혀 없을 때만 빈 문자열("")로 두세요.
+   - 삭제된 보드 요소와 무관한 일반 질문이면 deletedItems는 빈 배열([])로 두세요.
 """
 
 _WHY_SYSTEM_PROMPT = """당신은 MeetingPeek 회의 도우미 피크입니다.
@@ -128,6 +132,14 @@ class MeetingAskRequest(MeetingRecords):
     elementId: int | None = Field(default=None, ge=1)
 
 
+class DeletedItemRef(BaseModel):
+    """답변과 관련된 삭제 보드 요소 참조 (버린 아이디어 미리보기·복구·지운 이유 표시용)."""
+
+    seq: int = Field(..., ge=1)
+    elementId: int = Field(..., ge=1)
+    reason: str = Field(default="")
+
+
 class MeetingAskResponse(BaseModel):
     """질문 답변 / 변경 이유 추적 응답."""
 
@@ -136,12 +148,19 @@ class MeetingAskResponse(BaseModel):
     untilSeq: int = Field(default=0, ge=0)
     limited: bool = False
     sources: list[CatchUpSourceRef] = Field(default_factory=list)
+    deletedItems: list[DeletedItemRef] = Field(default_factory=list)
+
+
+class _DraftDeletedItem(BaseModel):
+    seq: Any
+    reason: str = Field(default="", max_length=240)
 
 
 class _AskDraft(BaseModel):
     found: bool
     answer: str = Field(default="", max_length=1200)
     sourceSeqs: list[Any] = Field(default_factory=list, max_length=8)
+    deletedItems: list[_DraftDeletedItem] = Field(default_factory=list, max_length=6)
 
 
 class _WhyDraft(BaseModel):
@@ -149,6 +168,28 @@ class _WhyDraft(BaseModel):
     answer: str = Field(default="", max_length=1200)
     reasonSeqs: list[Any] = Field(default_factory=list, max_length=8)
     historySeqs: list[Any] = Field(default_factory=list, max_length=8)
+
+
+_ASK_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "found": {"type": "boolean"},
+        "answer": {"type": "string"},
+        "sourceSeqs": {"type": "array", "items": {"type": "integer"}},
+        "deletedItems": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "seq": {"type": "integer"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["seq", "reason"],
+            },
+        },
+    },
+    "required": ["found", "answer", "sourceSeqs", "deletedItems"],
+}
 
 
 async def answer_meeting_question(
@@ -237,7 +278,7 @@ async def _answer_general_question(
         provider=provider,
         system_prompt=_ASK_SYSTEM_PROMPT,
         user_prompt=user_prompt,
-        schema=_AskDraft.model_json_schema(),
+        schema=_ASK_RESPONSE_SCHEMA,
         timeout_seconds=timeout_seconds,
     )
     try:
@@ -258,6 +299,20 @@ async def _answer_general_question(
 
     cited = _coerce_refs(draft.sourceSeqs, visible_seqs)
     verified = validate_sources(cited, ordered)
+    has_any_chat = any(
+        event.type == "CHAT" and isinstance(event.payload.get("content"), str) and event.payload["content"].strip()
+        for event in ordered
+    )
+    deleted_items = _verify_deleted_items(
+        draft.deletedItems,
+        visible_seqs=visible_seqs,
+        by_seq=by_seq,
+        allow_reason=has_any_chat,
+    )
+    if not deleted_items and _LOST_QUERY_RE.search(question):
+        deleted_items = _deleted_items_from_sources(verified, by_seq)
+    if not verified and deleted_items:
+        verified = validate_sources([SourceRef(seq=item.seq) for item in deleted_items], ordered)
     if not verified:
         return MeetingAskResponse(
             answer=NOT_FOUND_MESSAGE,
@@ -265,6 +320,7 @@ async def _answer_general_question(
             untilSeq=until_seq,
             limited=limited,
             sources=[],
+            deletedItems=[],
         )
 
     verified.sort(key=lambda ref: ref.seq)
@@ -275,6 +331,7 @@ async def _answer_general_question(
         untilSeq=until_seq,
         limited=limited,
         sources=sources,
+        deletedItems=deleted_items,
     )
 
 
@@ -410,11 +467,13 @@ def build_ask_evidence(
         return [], False
 
     tokens = _extract_query_tokens(question)
+    lost_query = bool(_LOST_QUERY_RE.search(question))
     matched_indices: set[int] = set()
-    if tokens:
+    if tokens or lost_query:
         for idx, row in enumerate(evidence):
             row_text = _row_searchable_text(row)
-            if any(token in row_text for token in tokens):
+            hit = (lost_query and bool(row.get("deleted"))) or any(token in row_text for token in tokens)
+            if hit:
                 for neighbor in range(
                     max(0, idx - _KEYWORD_CONTEXT_RADIUS),
                     min(len(evidence), idx + _KEYWORD_CONTEXT_RADIUS + 1),
@@ -546,11 +605,24 @@ def _build_base_evidence(
         }
         if event.el is not None:
             row["el"] = event.el
+        if event.type == "ELEMENT_DELETE":
+            row["deleted"] = True
         if event.at is not None:
             row["time"] = event.at.strftime("%H:%M")
         for key in ("text", "cells"):
             if key in data:
                 row[key] = data[key]
+        evidence.append(row)
+        seen_seqs.add(event.seq)
+
+    # 압축기에서 누락될 수 있는 의미 있는 삭제 이벤트(텍스트/표/연결 보유)는 항상 보존
+    for event in ordered:
+        if event.type != "ELEMENT_DELETE" or event.seq in seen_seqs:
+            continue
+        if not _is_restorable_deleted_event(event):
+            continue
+        row = _describe_element_history_row(event, records.members)
+        row["deleted"] = True
         evidence.append(row)
         seen_seqs.add(event.seq)
 
@@ -872,3 +944,66 @@ def _truncate(text: str, limit: int) -> str:
     if len(normalized) <= limit:
         return normalized
     return normalized[:limit] + "…"
+
+
+def _is_restorable_deleted_event(event: MeetingEvent) -> bool:
+    """버린 아이디어 카드로 복구할 만한 의미 있는 삭제 요소인지 판별합니다."""
+    if event.type != "ELEMENT_DELETE" or event.el is None:
+        return False
+    before = event.payload.get("before")
+    if not isinstance(before, Mapping):
+        return False
+    el_type = str(before.get("type", "")).upper()
+    if el_type == "STROKE":
+        return False
+    data = before.get("data")
+    if not isinstance(data, Mapping):
+        return False
+    if _extract_text(data):
+        return True
+    if el_type == "ARROW":
+        return isinstance(data.get("startLink"), Mapping) or isinstance(data.get("endLink"), Mapping)
+    return False
+
+
+def _verify_deleted_items(
+    raw_items: Sequence[_DraftDeletedItem],
+    *,
+    visible_seqs: set[int],
+    by_seq: Mapping[int, MeetingEvent],
+    allow_reason: bool,
+) -> list[DeletedItemRef]:
+    verified: list[DeletedItemRef] = []
+    seen_seqs: set[int] = set()
+    for item in raw_items:
+        seq = _coerce_seq(item.seq)
+        if seq is None or seq not in visible_seqs or seq in seen_seqs:
+            continue
+        event = by_seq.get(seq)
+        if event is None or not _is_restorable_deleted_event(event) or event.el is None:
+            continue
+        seen_seqs.add(seq)
+        reason = item.reason.strip() if allow_reason else ""
+        verified.append(DeletedItemRef(seq=seq, elementId=event.el, reason=reason))
+        if len(verified) >= _MAX_SOURCES:
+            break
+    return verified
+
+
+def _deleted_items_from_sources(
+    sources: Sequence[SourceRef],
+    by_seq: Mapping[int, MeetingEvent],
+) -> list[DeletedItemRef]:
+    items: list[DeletedItemRef] = []
+    seen: set[int] = set()
+    for ref in sources:
+        if ref.seq in seen:
+            continue
+        event = by_seq.get(ref.seq)
+        if event is None or not _is_restorable_deleted_event(event) or event.el is None:
+            continue
+        seen.add(ref.seq)
+        items.append(DeletedItemRef(seq=event.seq, elementId=event.el, reason=""))
+        if len(items) >= _MAX_SOURCES:
+            break
+    return items
