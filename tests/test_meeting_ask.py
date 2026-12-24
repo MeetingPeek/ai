@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 from fastapi.testclient import TestClient
 
@@ -180,6 +181,68 @@ def test_element_why_with_chat_reason_returns_answered(monkeypatch):
     assert body["status"] == "ANSWERED"
     assert [src["seq"] for src in body["sources"]] == [1, 2, 3]
     assert body["sources"][1]["messageId"] == 50
+
+
+def test_element_why_follows_restored_source_until_restore_point(monkeypatch):
+    prompts = []
+
+    class Provider:
+        name = "test"
+
+        async def generate(self, request):
+            prompts.append(json.loads(request.user_prompt))
+            return LLMResponse(
+                text="",
+                parsed={
+                    "reasonFound": True,
+                    "answer": "방문 고객이 기다리지 않게 하려고 만들었어요.",
+                    "reasonSeqs": [2],
+                    "historySeqs": [1, 5],
+                },
+            )
+
+    memo = {"type": "MEMO", "data": {"text": "픽업 알림"}}
+    events = [
+        {"seq": 1, "type": "ELEMENT_CREATE", "who": 1, "el": 31, "payload": memo},
+        {"seq": 2, "type": "CHAT", "who": 2, "payload": {"messageId": 50, "content": "방문 고객이 기다리지 않게 하죠."}},
+        {"seq": 3, "type": "ELEMENT_CREATE", "who": 1, "el": 40, "payload": {"type": "ARROW", "data": {"startLink": {"elementId": 31, "x": 1, "y": 0.5}}}},
+        {"seq": 4, "type": "ELEMENT_UPDATE", "who": 1, "el": 31, "payload": {"before": memo, "data": {"fill": "blue"}}},
+        {"seq": 5, "type": "ELEMENT_CREATE", "who": 1, "el": 32, "payload": {**memo, "restoredFrom": {"elementId": 31, "seq": 4}}},
+        {"seq": 6, "type": "ELEMENT_UPDATE", "who": 1, "el": 31, "payload": {"before": memo, "data": {"text": "원본만 바뀜"}}},
+        {"seq": 7, "type": "ELEMENT_CREATE", "who": 1, "el": 33, "payload": {**memo, "restoredFrom": {"elementId": 32, "seq": 5}}},
+    ]
+    client = _make_client(monkeypatch, provider=Provider())
+    res = client.post("/internal/ai/ask", json={"elementId": 33, "members": {"1": "이서윤", "2": "최민준"}, "events": events})
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "ANSWERED"
+    assert [src["seq"] for src in body["sources"]] == [1, 2, 5]
+    assert "메모 복원" in body["sources"][2]["label"]
+    # 여러 번 되살려도 처음까지 잇고, 가져온 뒤 원본에 생긴 변경은 넣지 않는다.
+    assert [row["seq"] for row in prompts[0]["targetElementHistory"]] == [1, 4, 5, 7]
+    assert 3 in {row["seq"] for row in prompts[0]["contextEvidence"]}
+
+    # 원본에게 물으면 원본의 이력만 쓴다.
+    client.post("/internal/ai/ask", json={"elementId": 31, "events": events})
+    assert [row["seq"] for row in prompts[1]["targetElementHistory"]] == [1, 4, 6]
+
+
+def test_element_why_ignores_malformed_restore_source(monkeypatch):
+    client = _make_client(monkeypatch)
+    for source in ("31", {"elementId": "31", "seq": 1}, {"elementId": 31}, {"elementId": 32, "seq": 2}, {"elementId": 31, "seq": 9}):
+        res = client.post(
+            "/internal/ai/ask",
+            json={
+                "elementId": 32,
+                "events": [
+                    {"seq": 1, "type": "ELEMENT_CREATE", "who": 1, "el": 31, "payload": {"type": "MEMO", "data": {}}},
+                    {"seq": 2, "type": "ELEMENT_CREATE", "who": 1, "el": 32, "payload": {"type": "MEMO", "data": {}, "restoredFrom": source}},
+                ],
+            },
+        )
+        assert res.status_code == 200
+        assert [src["seq"] for src in res.json()["sources"]] == [2]
 
 
 def test_element_why_without_chat_reason_falls_back_to_history_only(monkeypatch):

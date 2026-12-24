@@ -36,6 +36,7 @@
   - `elementId`가 `null`이면 공백 제외 1자 이상 필수(위반 시 `400 INVALID_REQUEST`).
   - `elementId`가 있으면 생략·빈 문자열 허용(AI 서버에서 기본 질문으로 보완).
 - `elementId`: `null` 또는 양의 정수(`>= 1`). 음수/0이면 `400 INVALID_REQUEST`.
+  - 되살린 요소면 생성 이벤트의 `payload.restoredFrom`을 따라 원본의 이력도 함께 봅니다. 원본은 가져온 시점(`restoredFrom.seq`)까지만 포함합니다.
 
 #### 성공 응답 (`200 OK`, `application/json`)
 ```json
