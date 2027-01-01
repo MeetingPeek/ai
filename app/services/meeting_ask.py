@@ -2,7 +2,7 @@
 
 1. 일반 질문(`elementId is None`):
    - 채팅 원문과 압축된 캔버스 의미 변경(생성·텍스트/표/색상/화살표 수정·삭제)을 결합합니다.
-   - 대량 기록에서는 질문 키워드 매칭 이벤트(+ 전후 문맥)와 최근 기록을 우선 보존합니다.
+   - 대량 기록에서는 질문에 구체적으로 맞는 이벤트와 가까운 대화 문맥을 우선 보존합니다.
    - 근거가 없거나 검증을 통과한 `seq`가 없으면 추측하지 않고 `NOT_FOUND`를 반환합니다.
 2. 요소 변경 이유 추적(`elementId is not None`):
    - 압축기가 위치/크기/빈 도형 등을 드롭하더라도 누락되지 않도록 원본 이벤트에서 대상 요소의 전체 이력을 먼저 추출합니다.
@@ -15,7 +15,9 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from math import log1p
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
@@ -47,6 +49,10 @@ _ASK_BUDGET_CHARS = min(MAX_TOTAL_BUDGET_CHARS, 28_000)
 _ELEMENT_CONTEXT_BEFORE = 12
 _ELEMENT_CONTEXT_AFTER = 6
 _KEYWORD_CONTEXT_RADIUS = 3
+_ASK_TERM_EQUIVALENTS = (
+    ("환승", "갈아타"),
+    ("텍스트", "글자"),
+)
 
 _ELEMENT_LABELS: dict[str, str] = {
     "MEMO": "메모",
@@ -462,36 +468,49 @@ def build_ask_evidence(
     ordered: Sequence[MeetingEvent],
     by_seq: Mapping[int, MeetingEvent],
 ) -> tuple[list[dict[str, Any]], bool]:
-    """일반 질문용 증거 목록을 구성합니다. 예산 초과 시 질문 키워드 매칭(+주변 문맥)을 최우선 보존합니다."""
+    """일반 질문의 근거를 관련도에 따라 선택하고 시간순으로 반환합니다."""
     evidence = _build_base_evidence(records, ordered, by_seq)
     if not evidence:
         return [], False
 
-    tokens = _extract_query_tokens(question)
+    terms = sorted({
+        next((group for group in _ASK_TERM_EQUIVALENTS if token in group), (token,))
+        for token in _extract_query_tokens(question)
+    })
     lost_query = bool(_LOST_QUERY_RE.search(question))
-    matched_indices: set[int] = set()
-    if tokens or lost_query:
-        for idx, row in enumerate(evidence):
-            row_text = _row_searchable_text(row)
-            hit = (lost_query and bool(row.get("deleted"))) or any(token in row_text for token in tokens)
-            if hit:
-                for neighbor in range(
-                    max(0, idx - _KEYWORD_CONTEXT_RADIUS),
-                    min(len(evidence), idx + _KEYWORD_CONTEXT_RADIUS + 1),
-                ):
-                    matched_indices.add(neighbor)
+    row_texts = [_row_searchable_text(row) for row in evidence]
+    matches = [
+        [group for group in terms if any(term in row_text for term in group)]
+        for row_text in row_texts
+    ]
+    frequencies = Counter(group for row_matches in matches for group in row_matches)
+    # A term that occurs throughout the meeting should not outweigh a more specific match.
+    weights = {
+        group: log1p((len(evidence) - count + 0.5) / (count + 0.5))
+        for group, count in frequencies.items()
+    }
+    deletion_weight = max(weights.values(), default=1.0) if lost_query else 0.0
+    direct_scores = [
+        sum(weights[group] for group in row_matches) + (deletion_weight if row.get("deleted") else 0.0)
+        for row, row_matches in zip(evidence, matches, strict=True)
+    ]
+    scores = direct_scores.copy()
+    for idx, score in enumerate(direct_scores):
+        if score == 0:
+            continue
+        start = max(0, idx - _KEYWORD_CONTEXT_RADIUS)
+        stop = min(len(evidence), idx + _KEYWORD_CONTEXT_RADIUS + 1)
+        for neighbor in range(start, stop):
+            # A neighboring line can explain a match without inheriting its full priority.
+            scores[neighbor] = max(scores[neighbor], score / (1 + abs(neighbor - idx)))
 
     recent_start = max(0, len(evidence) - 12)
 
-    def priority(idx: int) -> tuple[int, int]:
-        row = evidence[idx]
-        if idx in matched_indices:
-            return (3, row["seq"])
-        if idx >= recent_start:
-            return (2, row["seq"])
-        if _SIGNAL_RE.search(_row_searchable_text(row)):
-            return (1, row["seq"])
-        return (0, row["seq"])
+    def priority(idx: int) -> tuple[float, float, bool, bool, int]:
+        return (
+            scores[idx], direct_scores[idx], idx >= recent_start,
+            bool(_SIGNAL_RE.search(row_texts[idx])), evidence[idx]["seq"],
+        )
 
     ranked_indices = sorted(range(len(evidence)), key=priority, reverse=True)
     selected = _fit_budget(evidence, ranked_indices, _ASK_BUDGET_CHARS)
