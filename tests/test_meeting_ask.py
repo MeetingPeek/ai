@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings, get_settings
@@ -393,6 +394,36 @@ def test_long_meeting_preserves_early_keyword_match_and_element_context():
     why_seqs = {row["seq"] for row in why_evidence}
     assert 1 in why_seqs
     assert 2 in why_seqs
+
+
+@pytest.mark.parametrize(("question", "expected_seqs"), [
+    ("공유 링크 만료 시간은?", {1, 2, 51}),
+    ("환승 경로에는 텍스트 표시가 왜 필요해?", {3}),
+])
+def test_long_meeting_keeps_specific_matches_and_nearby_reason(question, expected_seqs):
+    messages = {
+        1: "공유 링크 만료 시간은 12시간으로 시작하죠.",
+        2: "야간 근무자가 퇴근하기 전에 접근할 수 있게요.",
+        3: "색만 보고는 갈아타는 길을 알기 어려워서 글자를 붙였어요.",
+        51: "공유 링크 만료 시간은 외부 검토 일정에 맞춰 48시간으로 변경해요.",
+    }
+    filler = "화면 점검에서는 링크를 열고 표시 위치를 봤어요. " + "화면 캡처를 팀에 남겼어요. " * 8
+    request = MeetingAskRequest.model_validate({
+        "question": question,
+        "events": [
+            {"seq": seq, "type": "CHAT", "payload": {
+                "messageId": seq,
+                "content": messages.get(seq, f"{seq}번째 {filler}"),
+            }}
+            for seq in range(1, 321)
+        ],
+    })
+    rows, limited = build_ask_evidence(request, question, request.events, {e.seq: e for e in request.events})
+    seqs = [row["seq"] for row in rows]
+
+    assert limited
+    assert expected_seqs.issubset(seqs)
+    assert seqs == sorted(seqs)
 
 
 def test_deleted_ideas_query_verifies_deleted_items_and_blocks_non_delete_hallucination(monkeypatch):
